@@ -496,9 +496,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
      rest=rest.slice(sw[0].length).trim();
    }
    const type=m[1].toUpperCase();
-   if(!format&&type!=='PAGE'&&sectionFormat!=='decimal')return {supported:false,reason:'An unformatted total-page field in a non-decimal section requires an explicit numeric format; Word/renderer defaults have not been verified.'};
    format=format||(type==='PAGE'?sectionFormat:'decimal');
-   if(!['decimal','decimalZero','upperRoman','lowerRoman','upperLetter','lowerLetter'].includes(format))return {supported:false,reason:'Unsupported page-number format: '+format};
+   if(!['decimal','decimalZero','upperRoman','lowerRoman','upperLetter','lowerLetter'].includes(format))return {supported:true,type,format:'decimal',instruction:input,fallback:'Page-number format '+format+' is not available in the generated counter and is shown as decimal.'};
    return {supported:true,type,format,instruction:input};
  }
  function formatCounter(value,format='decimal'){
@@ -1002,7 +1001,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     return allMapped&&text?{text:unicode,keepFont:false}:{text:legacy,keepFont:true};
   }
 
-  const COSMETIC = /^(PROPERTY_|UNDERLINE_STYLE|TEXT_ALIGNMENT|SHADING_PATTERN|SEGMENTED_CELL_BORDER|PAGE_VERTICAL_ALIGN|NEGATIVE_MARGINS|MIRROR_INDENTS|LOCALE_UNMAPPED|LINE_UNIT_PARAGRAPH_SPACING|LINE_NUMBERS|HEADER_ARTWORK|FLOW_UNDERLINE_COLOR|FLOW_TAB_LEADERS|FLOW_TAB_ALIGNMENT|FLOW_IMAGE_WIDTH|FLOW_LIST_MARKER_ALIGN|FLOATING_TABLE|EMBEDDED_FONTS|DRAWING_EFFECTS|DOCUMENT_GRID|DISTRIBUTED_ALIGNMENT|DIAGONAL_CELL_BORDER|CONDITIONAL_TABLE_GEOMETRY|CONDITIONAL_ROW_GEOMETRY|ROW_TABLE_EXCEPTION_GEOMETRY|CELL_VERTICAL_ALIGN_VALUE|CELL_TEXT_DIRECTION|CELL_FIT_TEXT|BORDER_STYLE|BORDER_EFFECT|CELL_SPACING|CELL_MARGIN_UNIT|FLOW_FACING_SECTIONS|AUTO_SPACING|CHARACTER_INDENT|NUMBER_FORMAT|PICTURE_BULLET|INVALID_TEXT_SCALE|FLOW_MIXED_DOUBLE_STRIKE|AMBIGUOUS_THEME_TRANSFORM|MISSING_STYLE|LINE_BREAK_CLEAR|WORD_UNDERLINE_PREVIEW|FLOW_CELL_NOWRAP|MERGE_CONTINUATION_CONTENT|IMAGE_SIZE)/;
+  const COSMETIC = /^(PROPERTY_|UNDERLINE_STYLE|TEXT_ALIGNMENT|SHADING_PATTERN|SEGMENTED_CELL_BORDER|PAGE_VERTICAL_ALIGN|NEGATIVE_MARGINS|MIRROR_INDENTS|LOCALE_UNMAPPED|LINE_UNIT_PARAGRAPH_SPACING|LINE_NUMBERS|HEADER_ARTWORK|FLOW_UNDERLINE_COLOR|FLOW_TAB_LEADERS|FLOW_TAB_ALIGNMENT|FLOW_IMAGE_WIDTH|FLOW_LIST_MARKER_ALIGN|FLOATING_TABLE|EMBEDDED_FONTS|DRAWING_EFFECTS|DOCUMENT_GRID|DISTRIBUTED_ALIGNMENT|DIAGONAL_CELL_BORDER|CONDITIONAL_TABLE_GEOMETRY|CONDITIONAL_ROW_GEOMETRY|ROW_TABLE_EXCEPTION_GEOMETRY|CELL_VERTICAL_ALIGN_VALUE|CELL_TEXT_DIRECTION|CELL_FIT_TEXT|BORDER_STYLE|BORDER_EFFECT|CELL_SPACING|CELL_MARGIN_UNIT|FLOW_FACING_SECTIONS|AUTO_SPACING|CHARACTER_INDENT|NUMBER_FORMAT|PICTURE_BULLET|INVALID_TEXT_SCALE|FLOW_MIXED_DOUBLE_STRIKE|AMBIGUOUS_THEME_TRANSFORM|MISSING_STYLE|LINE_BREAK_CLEAR|WORD_UNDERLINE_PREVIEW|FLOW_CELL_NOWRAP|MERGE_CONTINUATION_CONTENT|IMAGE_SIZE|FLOW_SPLIT_PAGE_COUNTER)/;
   class DocxModel {
     constructor(zip, name, bytes, packageInfo) {
       this.zip = zip; this.name = name; this.bytes = bytes; this.packageInfo = packageInfo;
@@ -3028,6 +3027,7 @@ root.Validation={xfa,stages,preflight,grouping};
           const field=Native.fieldSpec(node.dataset.fieldInstruction||node.dataset.field,sectionFormat),element=node.querySelector('.word-run')||node,style=fontStyle(element,p,model);
           if(!field.supported)model.issue('FLOW_COUNTER_FORMAT',field.reason,'blocker',p.dataset.source);
           else {
+            if(field.fallback)model.issue('FLOW_COUNTER_FORMAT_FALLBACK',field.fallback,'warning',p.dataset.source);
             const id=node.dataset.fieldId,previous=fields.get(id);
             const varied=Array.from(node.querySelectorAll('.word-run')).some(el=>JSON.stringify(fontStyle(el,p,model))!==JSON.stringify(style));
             if(varied||previous&&JSON.stringify(previous.style)!==JSON.stringify(style))model.issue('FLOW_COUNTER_MIXED_FORMAT','One counter result has multiple character formats; a single embedded live value cannot preserve internal cached-digit formatting.','blocker',p.dataset.source);
@@ -3255,7 +3255,7 @@ root.Validation={xfa,stages,preflight,grouping};
         const text=chunk.map(t=>['text','field'].includes(t.type)?t.text:t.type==='tab'?'\t':'\n').join('');
         if(chunk.some(t=>t.type==='field')){
           model.issue('FLOW_LIVE_COUNTERS','Live page counters use application-generated layout-ready scripts and hidden named fields. Source DOCX code is never executed. Target Adobe pagination and script execution must be checked.','warning',source);
-          if(part==='word/document.xml'&&!metrics.keepLines&&chunk.some(t=>t.type==='field'&&t.field.type==='PAGE'))issue('FLOW_SPLIT_PAGE_COUNTER','A PAGE field in a splittable body paragraph cannot be assigned to its final fragment without Adobe layout inspection. Source keep-lines or a header/footer counter is required for strict export.',source);
+          if(part==='word/document.xml'&&!metrics.keepLines&&chunk.some(t=>t.type==='field'&&t.field.type==='PAGE'))issue('FLOW_SPLIT_PAGE_COUNTER','A PAGE field in body text shows the page on which its paragraph starts. If the paragraph splits across pages before the field, the number can be one lower than in Word.',source);
         }
         const decorated=chunk.filter(t=>t.style&&['text','line','field','tab'].includes(t.type));
         let base=m.base;
@@ -3459,7 +3459,7 @@ root.Validation={xfa,stages,preflight,grouping};
     const siblingUnique=[...draws,...subs,...fields].every(n=>[...n.parentElement.children].filter(c=>c!==n&&['draw','subform','field'].includes(c.localName)&&c.getAttribute('name')===n.getAttribute('name')).length===0);
     const results={wellFormedXML:true,uniqueXmlIds:ids.size===doc.querySelectorAll('[id]').length,uniqueContainerNames:siblingUnique,validContainerNames:names.every(Maintain.validName),
       noPositionedBodyText:draws.filter(n=>[...n.children].some(c=>c.localName==='value'&&[...c.children].some(v=>['exData','text'].includes(v.localName)))).every(n=>!['x','y','h','maxH'].some(a=>n.hasAttribute(a))),
-      onlyApplicationGeneratedCounterScripts:Array.from(doc.getElementsByTagNameNS(ns,'script')).every(n=>{const name=n.parentElement?.parentElement?.getAttribute('name'),helper=flow.treeNodes.find(t=>t.kind==='counter'&&t.name===name);return helper&&n.textContent===Native.counterProgram(helper.config)&&n.parentElement.getAttribute('activity')==='ready'&&n.parentElement.getAttribute('ref')==='$layout';}),
+      onlyApplicationGeneratedCounterScripts:Array.from(doc.getElementsByTagNameNS(ns,'script')).every(n=>{const field=n.parentElement?.parentElement,id=field?.localName==='field'?field.getAttribute('id'):null,helper=id&&flow.treeNodes.find(t=>t.kind==='counter'&&t.fieldId===id);return helper&&n.textContent===Native.counterProgram(helper.config)&&n.parentElement.getAttribute('activity')==='ready'&&n.parentElement.getAttribute('ref')==='$layout';}),
       counterFieldsAccountedFor:fields.length===(flow.counterCount||0)&&doc.getElementsByTagNameNS(ns,'script').length===(flow.counterCount||0),
       localFloatingFieldReferencesResolve:Array.from(doc.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','span')).filter(n=>n.hasAttributeNS('http://www.xfa.org/schema/xfa-data/1.0/','embed')).every(n=>{const ref=n.getAttributeNS('http://www.xfa.org/schema/xfa-data/1.0/','embed');return ref.startsWith('#')&&ids.get(ref.slice(1))?.localName==='field';}),
       overflowLeadersResolve:Array.from(doc.getElementsByTagNameNS(ns,'overflow')).every(n=>{const ref=n.getAttribute('leader');if(!ref)return true;const m=/^([A-Za-z_][A-Za-z0-9_]*)\[0\]$/.exec(ref);return m&&[...n.parentElement.children].some(c=>c.localName==='subform'&&c.getAttribute('layout')==='row'&&c.getAttribute('name')===m[1]);}),
