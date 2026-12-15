@@ -1,4 +1,4 @@
-# FormSync 9.0
+# FormSync 9.1
 
 Open **FormSync.html** in a modern browser, choose a DOCX, convert it and save the XDP. The converter runs locally. The HTML file contains the application and its ZIP reader. The separate docx-compare.html tool compares Word documents.
 
@@ -7,11 +7,19 @@ Open **FormSync.html** in a modern browser, choose a DOCX, convert it and save t
 **Optimise for Workbench** is on by default. Structure the Word file with heading styles and give its content controls unique tags. FormSync creates a flowing body under the document root. Each Word section keeps its page master and overflow rules. An automatically wrapped line or an automatically generated page does not start a new object.
 
 - A heading with content creates a named subform such as `PersonalDetails`. The heading itself remains editable. Nested heading levels define nested groups.
-- Consecutive body paragraphs with compatible formatting share one editable rich-text object. Each source paragraph remains a separate XHTML paragraph. Hard breaks, bookmarks, lists, blank lines, controls, paragraph keep rules and changes in paragraph style separate blocks. Where a blank line becomes spacing, its source remains in the structure report.
+- Consecutive body paragraphs with compatible formatting share small, editable rich-text objects. Each source paragraph remains a separate XHTML paragraph. Hard breaks, bookmarks, lists, blank lines, controls, paragraph keep rules and changes in paragraph style separate blocks. Where a blank line becomes spacing, its source remains in the structure report.
 - Put a short label and one control in the same Word paragraph to get a native caption. A checkbox can also have its caption on the right. Complex labels and multiple controls keep their separate runs. For untagged controls a caption can supply the visible object name, while the data binding stays independent.
 - The converter keeps native table rows and columns. Simple text cells use one draw each. Spanning merges, complex cells and repeated data retain containers where needed. It attaches a hard break to a suitable existing group or keeps a dedicated break when the next object cannot carry it.
 
-After conversion, open **Details & tools → Hierarchy & names**. Search by path, caption or binding. Select an object to inspect or rename it, and save a naming profile to reuse on the next conversion. **Save structure** lists the original Word paths for each combined block. Naming profiles from earlier exports can keep individually named paragraphs separate. Check the unmatched count when changing modes.
+### Text object size
+
+**Details & tools → Maximum paragraphs per text object** defaults to **5**. Choose a value from 1 to 5 before converting. A value of 1 gives each body paragraph its own object while keeping the named groups and field captions. The JavaScript equivalent is `Converter.convert(file, {maxParagraphsPerBlock: 1})`.
+
+FormSync starts another object before combining paragraphs would exceed 3,000 UTF-16 code units (including one separator between paragraphs) or 48 text runs. These are editing defaults, not measured Workbench performance thresholds. A single long or heavily formatted Word paragraph stays intact. The hierarchy summary flags those paragraphs. To make one smaller, add paragraph breaks in Word and reconvert.
+
+### Names and bindings
+
+After conversion, open **Details & tools → Hierarchy & names**. Search by path, caption or binding. Select an object to inspect or rename it, and save a naming profile to reuse on the next conversion. **Save structure** lists the original Word paths for each combined block. Naming profiles from earlier exports can keep individually named paragraphs separate. Check the unmatched count when changing modes or block sizes. A saved block name is skipped if the new block has different content.
 
 If external scripts rely on the previous object paths, clear **Optimise for Workbench** and convert again. In JavaScript the equivalent is `Converter.convert(file, {workbench: false})`. Keep the same mode and naming profile across revisions. Choosing `textEncoding: 'native-only'` also disables paragraph consolidation and stops export when rich text is required.
 
@@ -21,7 +29,7 @@ If external scripts rely on the previous object paths, clear **Optimise for Work
 | --- | ---: | ---: |
 | Application with three sections, three fields and a table | 38 objects | 23 objects |
 | Questionnaire with 20 short labels and inputs | 62 objects | 22 objects |
-| 300 consecutive compatible paragraphs | 300 text draws | 1 rich-text draw with 300 paragraphs |
+| 300 short compatible paragraphs | 300 text draws | 60 rich-text draws of 5 paragraphs each |
 
 The first two rows count all XFA subforms, fields and draws. The last row counts text draws only. These checks inspect the generated template. They do not measure rendered page counts.
 
@@ -60,7 +68,7 @@ Tests generate DOCX packages in memory, run the public converter, assert the exp
 
 ## Adobe acceptance checks
 
-1. Open application.xdp and check that the PersonalDetails group holds the heading, one instructions object and two fields. Edit a caption, then lengthen the instructions. Use long.xdp to check overflow and page breaks. Save reference PDFs from Word with matching fonts and page settings. Open the XDPs in Designer, inspect bindings, preview the dynamic form, save a copy and reopen it.
+1. Open application.xdp and check that the PersonalDetails group holds the heading, one instructions object and two fields. Edit a caption, then lengthen the instructions. In long.xdp, open and edit the first, middle and last text blocks. Check response time, text order and page overflow. Save reference PDFs from Word with matching fonts and page settings. Open the XDPs in Designer, inspect bindings, preview the dynamic form, save a copy and reopen it.
 2. Check that the checkbox toggles, the dropdown shows Plus and submits P, the date is 2026-01-15, the placeholder starts empty and the locked field stays read-only. Verify the mixed example retains a working page counter.
 3. In AEM Forms, render the repeat example with two Lines records containing different SKU values. Verify two independent instances. Check even-page headers and footers using enough content to overflow each section.
 4. Print or export **static, flattened PDFs** of the Adobe results. Compare each to its Word reference with the optional local utility.
