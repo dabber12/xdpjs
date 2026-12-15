@@ -1085,7 +1085,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if(spec.placeholder)return '';
       if(spec.kind==='choiceList'){
         const option=spec.options.find(o=>o.label===display)||spec.options.find(o=>o.value===display);
-        if(!option&&!spec.editable&&display)this.issue('UNKNOWN_CHOICE','A selected value is absent from the Word dropdown.','blocker',spec.source);
+        if(!option&&!spec.editable&&display){
+          this.issue('UNKNOWN_CHOICE','The selected value is absent from the dropdown. Drafts retain it as an extra option.','blocker',spec.source);
+          spec.options.push({label:display,value:display});
+        }
         return option?.value??display;
       }
       if(spec.kind==='dateTimeEdit'){
@@ -1573,7 +1576,13 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                     if(field&&markField(field,content.textContent,span)) {
                       // Cached pieces of a single complex field share one semantic identity.
                     } else if(symbolFonts.test(String(span._flowFont?.family||'').trim())&&/[\uF000-\uF0FF]/.test(content.textContent)){
-                      span.append(SourceModel.text(symbolText(span._flowFont.family,content.textContent).text));
+                      const mapped=symbolText(span._flowFont.family,content.textContent);
+                      if(mapped.keepFont)span.append(SourceModel.text(mapped.text));
+                      else {
+                        const glyph=el('span','unicode-symbol');
+                        glyph.style.fontFamily='"Segoe UI Symbol"';glyph.textContent=mapped.text;
+                        this.fonts.add('Segoe UI Symbol');span.append(glyph);
+                      }
                     } else {
                       for(const piece of Typography.segmentSource(content.textContent,span._flowFont,this)){
                         const overrides=piece.overrides||{},different=piece.family!==(span._flowFont?.family||'Times New Roman')||Object.keys(overrides).length;
@@ -1600,6 +1609,9 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                     const family=A(content,'font','Symbol'),raw=String.fromCodePoint(parseInt(A(content,'char','003F'),16)||0x3F),mapped=symbolText(family,raw)||{text:raw,keepFont:true};
                     const symbol=el('span');symbol.textContent=mapped.text;
                     if(mapped.keepFont){symbol.style.fontFamily='"'+family.replace(/["\\]/g,'')+'"';symbol._flowFont={...span._flowFont,family};this.fonts.add(family);}
+                    else if(symbolFonts.test(span._flowFont?.family||'')){
+                      symbol.style.fontFamily='"Segoe UI Symbol"';this.fonts.add('Segoe UI Symbol');
+                    }
                     span.append(symbol); break;
                   }
                   case 'drawing': {
@@ -2322,6 +2334,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    const autoName=(n,ctx)=>{
      const label=n.label||n.text;
      switch(n.kind){
+       case 'inputRow':return 'FormRow';
        case 'input':return n.spec.name;
        case 'document':return words(label,4,'Document');
        case 'section':return flow.sections.length>1?'Section'+n.index:'Body';
@@ -2834,7 +2847,7 @@ function xfa(xml){
    if(c.namespaceURI===NS&&['subform','draw','field'].includes(c.localName)&&c.hasAttribute('name')){const name=c.getAttribute('name');if(names.has(name))add('SIBLING_NAME','Repeated sibling names make generated maintenance references ambiguous.',c);names.add(name);}
   }
   if(!['proto','extras','pageSet','items'].includes(n.localName))for(const [key,count] of counts){const name=key.slice(key.lastIndexOf('#')+1);if(count>1&&!(n.localName==='field'&&name==='items'&&count===2)&&!repeatable.has(name)&&!['edge','corner'].includes(name))add('SINGLETON_COUNT','Repeated singleton child '+name+'.',n);}
-  if(n.localName==='ui'&&n.children.length!==1)add('UI_COUNT','Exactly one widget is required.',n);
+  if(n.localName==='ui'&&n.parentElement?.localName==='field'&&n.children.length!==1)add('UI_COUNT','Exactly one widget is required.',n);
   if(n.localName==='bind'&&n.getAttribute('match')==='dataRef'&&!/^(?:\$record\.)?[A-Za-z_][A-Za-z0-9_]{0,95}(?:\[\*\])?$/.test(n.getAttribute('ref')||''))add('DATA_REF','Invalid generated data reference.',n);
   if(n.localName==='value'&&n.children.length!==1)add('VALUE_KIND_COUNT','Exactly one emitted value kind is required.',n);
   if(n.localName==='exData'&&(n.getAttribute('contentType')!=='text/html'||n.children.length!==1))add('RICH_CONTENT','Emitted rich text needs one XHTML wrapper and text/html content type.',n);
@@ -3324,7 +3337,7 @@ root.Validation={xfa,stages,preflight,grouping};
     function collapseSpacing(nodes) {
       let previous=null;
       for(const n of nodes){
-        if(n.kind!=='text'){previous=null;continue;}
+        if(!['text','inputRow'].includes(n.kind)){previous=null;continue;}
         if(previous){
           const a=previous.metrics,b=n.metrics;
           if(a.styleId===b.styleId){if(a.contextual)a.after=0;if(b.contextual)b.before=0;}
@@ -3447,7 +3460,7 @@ root.Validation={xfa,stages,preflight,grouping};
         if(t.type==='break'){flush();result.push({kind:'break',type:t.kind,source});}
         else if(t.type==='input'){
           flush();
-          if(tokens.length>1)model.issue('INLINE_CONTROL','Inline fields and adjacent text flow as separate objects in reading order.','warning',source);
+          if(tokens.length>1)model.issue('INLINE_CONTROL','Inline control widths are estimated. Long labels and complex paragraphs can wrap onto separate lines.','warning',source);
           result.push({kind:'input',source:t.spec.source,role:t.spec.kind,label:t.spec.alias||t.spec.name,
             spec:t.spec,value:t.value,w:width,h:Math.max(18,(t.style||m.base).size*1.6),style:t.style||m.base,part,section});
         }
@@ -3459,6 +3472,22 @@ root.Validation={xfa,stages,preflight,grouping};
       // A hard page break creates paragraph parts, not per-line or per-word fragments.
       Object.freeze(contract.fragments);Object.freeze(contract.splitReasons);Object.freeze(contract);
       const textParts=result.filter(r=>r.kind==='text');textParts.slice(0,-1).forEach(r=>r.metrics.after=0);
+      // Keep short labels and fields together without using browser layout measurements.
+      const inputs=result.filter(n=>n.kind==='input');
+      if(inputs.length&&!frame&&result.every(n=>n.kind==='input'||n.kind==='text'&&n.tokens.every(t=>t.type==='text'))){
+        const available=width-m.left-m.right;
+        const labels=textParts.map(n=>Math.max(8,Math.ceil(Array.from(n.text).length*n.style.size*0.6+5)));
+        const flexible=inputs.filter(n=>n.spec.kind!=='checkButton').length;
+        const remaining=available-labels.reduce((a,b)=>a+b,0)-18*(inputs.length-flexible);
+        if(remaining>=flexible*36&&available>0){
+          textParts.forEach((n,i)=>{
+            n.w=labels[i];
+            Object.assign(n.metrics,{before:0,after:0,left:0,right:0,indent:0});
+          });
+          for(const input of inputs)input.w=input.spec.kind==='checkButton'?18:Math.floor(remaining*1000/flexible)/1000;
+          return [{kind:'inputRow',role:'form-row',source,w:width,children:result,metrics:m,paragraphId:contract.id}];
+        }
+      }
       if(tokens.some(t=>t.type==='image'&&!t.element._anchor?.story)){
         return [{kind:'group',source,layout:'tb',w:width,metrics:m,children:result,imageParagraph:true}];
       }
@@ -3583,6 +3612,7 @@ root.Validation={xfa,stages,preflight,grouping};
     const objects=all.filter(n=>!spacedObjects.has(n));for(const section of sections)section.draws=section.draws.filter(n=>!spacedObjects.has(n));
     const result={sections,objects,objectCount:objects.length,sourceSections,spacingParagraphs,paragraphContracts:Object.freeze(paragraphContracts),locale:model.locale||"en_US"};
     if(root.Maintain)Maintain.prepare(result,model,{profile,grouping,sharedStyles});
+    // The XML data path follows the Word tag even when an object is renamed in Designer.
     const bindings=new Map();
     for(const n of result.treeNodes){
       if(n.kind!=='input'&&n.control?.spec?.kind!=='repeat')continue;
@@ -3602,6 +3632,10 @@ root.Validation={xfa,stages,preflight,grouping};
   function nodesXML(nodes,library,policy='auto') {
     return nodes.map(n=>{
       const meta=xmlMeta('sourceInfo',root.Maintain?Maintain.metadata(n):{source:n.source});
+      if(n.kind==='inputRow'){
+        const m=n.metrics;
+        return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(m.keepLines,m.keepNext)}${marginXML(m.left,m.right,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
+      }
       if(n.kind==='input'){
         const f=n.spec,items=(values,save)=>`<items save="${save}">${values.map(v=>'<text>'+esc(v)+'</text>').join('')}</items>`;
         let ui,choices='',type='text';
@@ -3775,6 +3809,7 @@ root.Validation={xfa,stages,preflight,grouping};
         const pad=n.box?n.box.above+n.box.below+n.box.insets.t+n.box.insets.b:m.before+m.after+m.padding.top+m.padding.bottom;
         h+=pad+lines*lh.line+lh.extraBelow+(m.spacingBefore||0)+(m.spacingAfter||0);
       }else if(n.kind==='image'||n.kind==='input')h+=n.h;
+      else if(n.kind==='inputRow')h+=n.metrics.before+n.metrics.after+Math.max(...n.children.map(c=>storyHeight([c],c.w)));
       else if(n.kind==='table')h+=n.rows.reduce((sum,r)=>sum+Math.max(r.minH||0,0,...r.cells.map(c=>c.kind==='text'?storyHeight([c],c.w):storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0))),0);
       else if(n.children)h+=storyHeight(n.children,n.w||width)+(n.outer?n.outer.top+n.outer.bottom:0);
     }
