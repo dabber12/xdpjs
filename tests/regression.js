@@ -213,15 +213,21 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     const longFile=await make('long',ordered.map(normal).join(''));
     const long=await Converter.convert(longFile);
     const output=parse(long);
-    eq(all(output,'draw').length,1);
-    eq(Array.from(output.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')).map(n=>n.textContent),ordered);
-    eq(all(output,'draw')[0].hasAttribute('h'),false);
-    eq(all(output,'draw')[0].hasAttribute('maxH'),false);
+    const draws=all(output,'draw');
+    eq(draws.length,60);
+    const paragraphs=draws.map(d=>Array.from(d.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')).map(n=>n.textContent));
+    eq(paragraphs.every(block=>block.length===5),true);
+    eq(paragraphs.flat(),ordered);
+    eq(draws.every(d=>!d.hasAttribute('h')&&!d.hasAttribute('maxH')),true);
+    eq(long.flow.maintenance.largestBlockParagraphs,5);
     eq(all(output,'pageArea').length,1);
     const names=app.Maintain.profile(long.flow,long.model);
-    names.names[long.flow.objects[0].key]='TermsAndConditions';
+    names.names[long.flow.objects[1].key]='TermsAndConditions';
     const again=await Converter.convert(longFile,{profile:names,sharedStyles:true});
-    eq(all(parse(again),'draw').map(n=>n.getAttribute('name')),['TermsAndConditions']);
+    const renamed=all(parse(again),'draw');
+    eq(renamed.length,60);
+    eq(renamed[1].getAttribute('name'),'TermsAndConditions');
+    eq(renamed[1].getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')[0].textContent,'Paragraph 6');
     eq(again.flow.maintenance.profileUnmatched.length,0);
     const separated=await make('boundaries',normal('One')+normal('Two')+para('')+normal('Three')+normal('Four')+
       para('<w:bookmarkStart w:id="1" w:name="EffectiveDate"/>'+run('Date')+'<w:bookmarkEnd w:id="1"/>')+
@@ -231,7 +237,42 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(blocks.flow.maintenance.emptyParagraphsRepresentedAsSpacing,1);
     eq(blocks.xml.includes('font-weight:bold'),true);
     await capture(longFile,long.xml);
-    report('300 editable paragraphs in one growing draw, saved names, bookmarks and styled runs');
+    report('300 paragraphs in 60 small text objects, saved names, bookmarks and styled runs');
+    const sizes=result=>result.flow.objects.map(n=>n.paragraphs?.length||1);
+    const short=await make('short',ordered.slice(0,11).map(normal).join(''));
+    const standard=await Converter.convert(short);
+    eq(sizes(standard),[5,5,1]);
+    const profile=app.Maintain.profile(standard.flow,standard.model);
+    const original=standard.flow.objects[0].key;
+    profile.names[original]='EntireFirstBlock';
+    const smaller=await Converter.convert(short,{maxParagraphsPerBlock:3,profile});
+    eq(sizes(smaller),[3,2,3,2,1]); // Existing named starts remain boundaries.
+    eq(smaller.flow.maintenance.profileUnmatched.includes(original),true);
+    eq(smaller.flow.objects.some(o=>o.name==='EntireFirstBlock'),false);
+    eq(sizes(await Converter.convert(short,{maxParagraphsPerBlock:3})),[3,3,3,2]);
+    const single=await Converter.convert(await make('single',normal('First')+normal('Second')+
+      para(run('Name: ')+sdt('FullName','<w:text/>',run('Jo')))),{maxParagraphsPerBlock:1});
+    eq(sizes(single),[1,1]);
+    eq(all(parse(single),'caption').length,1);
+    for(const invalid of [0,6,1.5]){
+      let stopped=false;
+      try{await Converter.convert(short,{maxParagraphsPerBlock:invalid});}
+      catch(error){stopped=error.message.includes('maxParagraphsPerBlock');}
+      eq(stopped,true);
+    }
+    const sizeCase=async body=>sizes(await Converter.convert(await make('limit',body)));
+    eq(await sizeCase(normal('x'.repeat(1500))+normal('y'.repeat(1499))),[2]);
+    eq(await sizeCase(normal('x'.repeat(1500))+normal('y'.repeat(1500))),[1,1]);
+    const longText='z'.repeat(3001);
+    const intact=await Converter.convert(await make('intact',normal(longText)+normal('Alpha')+normal('Beta')));
+    eq(sizes(intact),[1,2]);
+    eq(intact.flow.objects[0].text,longText);
+    eq(intact.flow.maintenance.oversizedSingleParagraphs,1);
+    const styled=count=>para(Array.from({length:count},(_,i)=>i%2?
+      '<w:r><w:rPr><w:b/></w:rPr><w:t>B</w:t></w:r>':run('A')).join(''));
+    eq(await sizeCase(styled(24)+styled(24)),[2]);
+    eq(await sizeCase(styled(24)+styled(25)),[1,1]);
+    report('Configurable block size, saved-name boundaries, character budget and formatting budget');
     const repeatDoc=parse(await Converter.convert(repeat));
     eq(all(repeatDoc,'field')[0].parentElement.getAttribute('name'),'Lines');
     const br=type=>'<w:r><w:br w:type="'+type+'"/></w:r>';
