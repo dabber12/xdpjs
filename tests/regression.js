@@ -47,6 +47,13 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   let rejected=false;
   try{Flow.validate(out.xml.replace('$record.Customer','$record.Wrong'),out.flow);}catch(e){rejected=e.message.includes('interactiveFieldsPreserved');}
   eq(rejected,true);
+  eq(f[0].parentElement.getAttribute('layout'),'lr-tb');
+  const profile=app.Maintain.profile(out.flow,out.model);
+  profile.names[out.flow.inputs[0].key]='EditedName';
+  const renamed=await Converter.convert(fields,{profile});
+  const edited=all(parse(renamed),'field')[0];
+  eq(edited.getAttribute('name'),'EditedName');
+  eq(all(edited,'bind')[0].getAttribute('ref'),'$record.Customer');
   await capture(fields,out.xml);
   report('Bound fields, selection values, locking, placeholders and tamper detection');
   const item=sdt('Row','<w15:repeatingSectionItem/>',para(sdt('SKU','<w:text/>',run('ABC'))));
@@ -62,6 +69,21 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   const dupe=para(sdt('Same','<w:text/>',run('X'))+sdt('Same','<w:text/>',run('Y')));
   await blocked(await make('duplicate',dupe),'DUPLICATE_BINDING');
   report('Duplicate data bindings');
+  const combo=sdt('Special / options','<w:comboBox><w:listItem w:value="Apple"/></w:comboBox>',run('Orange'));
+  const tick='<w:r><w:rPr><w:rFonts w:ascii="Wingdings" w:hAnsi="Wingdings"/></w:rPr><w:t>&#xF0FC;</w:t></w:r>';
+  const mixed=await make('mixed',para(tick)+'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid><w:tr><w:tc>'+para(combo)+'</w:tc></w:tr></w:tbl>'+
+    para('<w:fldSimple w:instr="PAGE">'+run('1')+'</w:fldSimple>'));
+  const combined=await Converter.convert(mixed);
+  const comboXML=parse(combined);
+  const entry=all(comboXML,'field').find(n=>all(n,'choiceList').length);
+  eq(all(entry,'bind')[0].getAttribute('ref'),'$record.Field_SpecialOptions');
+  eq(all(entry,'value')[0].textContent,'Orange');
+  eq(all(entry,'choiceList')[0].getAttribute('textEntry'),'1');
+  eq(all(comboXML,'script').length,1);
+  eq(combined.flow.objects[0].text,'✓');
+  eq(combined.flow.objects[0].tokens[0].style.family,'Segoe UI Symbol');
+  await capture(mixed,combined.xml);
+  report('Table combo, tag normalization, symbol fonts and live page counters');
   const spacing=await make('spacing',para('<w:pPr><w:spacing w:after="120"/></w:pPr>'+run('Top'))+
     para('<w:pPr><w:spacing w:before="200"/></w:pPr><w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>'));
   const spaced=await Converter.convert(spacing);
