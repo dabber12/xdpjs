@@ -37,10 +37,10 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     para(sdt('Notes','<w:lock w:val="contentLocked"/><w:text w:multiLine="1"/>',run('Locked'))));
   const out=await Converter.convert(fields);
   const f=all(parse(out),'field');
-  eq(f.map(n=>n.getAttribute('name')),['Customer','Agreed','Plan','Start','Blank','Notes']);
+  eq(f.map(n=>n.getAttribute('name')),['fldCustomer','chkAgreed','ddlPlan','dtStart','fldBlank','fldNotes']);
   eq(f.map(n=>all(n,'ui')[0].firstElementChild.localName),['textEdit','checkButton','choiceList','dateTimeEdit','textEdit','textEdit']);
   eq(f.map(n=>all(n,'value')[0].textContent),['A & B','1','P','2026-01-15','','Locked']);
-  eq(f.map(n=>all(n,'bind')[0].getAttribute('ref')),f.map(n=>'$record.'+n.getAttribute('name')));
+  eq(f.map(n=>all(n,'bind')[0].getAttribute('ref')),['Customer','Agreed','Plan','Start','Blank','Notes'].map(tag=>'$record.'+tag));
   eq(all(f[2],'items').map(i=>all(i,'text').map(t=>t.textContent)),[['Basic','Plus'],['B','P']]);
   eq(f[5].getAttribute('access'),'readOnly');
   eq(all(parse(out),'draw').map(n=>all(n,'value')[0].textContent),['Name ',' end']);
@@ -59,8 +59,9 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   const item=sdt('Row','<w15:repeatingSectionItem/>',para(sdt('SKU','<w:text/>',run('ABC'))));
   const repeat=await make('repeat',sdt('Lines','<w15:repeatingSection/>',item));
   const repeated=await Converter.convert(repeat,{grouping:false});
-  const group=all(parse(repeated),'subform').find(n=>n.getAttribute('name')==='Lines');
+  const group=all(parse(repeated),'subform').find(n=>n.getAttribute('name')==='sfLines');
   eq(all(group,'occur')[0].getAttribute('max'),'-1');
+  eq(all(group,'field')[0].getAttribute('name'),'fldSKU');
   eq(all(group,'bind')[0].getAttribute('ref'),'$record.Lines[*]');
   eq(all(all(group,'field')[0],'bind')[0].getAttribute('ref'),'SKU');
   await capture(repeat,repeated.xml);
@@ -108,6 +109,11 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   const even=all(parse(draft),'pageArea').filter(p=>p.getAttribute('oddOrEven')==='even');
   eq(even.length,2);
   for(const page of even)eq(all(page,'draw').map(d=>all(d,'value')[0].textContent),['Even header','Even footer']);
+  even.forEach((page,i)=>{
+    eq(page.getAttribute('name'),'mpEvenSection'+(i+1));
+    eq(all(page,'subform').map(n=>n.getAttribute('name')),['sfHeaderEvenSection'+(i+1),'sfFooterEvenSection'+(i+1)]);
+    eq(all(page,'draw').map(n=>n.getAttribute('name')),['txtHeaderText','txtFooterText']);
+  });
   await capture(facing,draft.xml);
   report('Multi-section facing masters and strict parity guard');
   {
@@ -121,7 +127,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(labels.map(c=>all(c,'value')[0].textContent),['First name: ',' I agree','Start date: ']);
     eq(labels.map(c=>c.getAttribute('placement')),['left','right','left']);
     eq(all(doc,'draw').length,0);
-    eq(all(doc,'field').map(c=>c.getAttribute('name')),['FirstName','Agreement','StartDate','Only']);
+    eq(all(doc,'field').map(c=>c.getAttribute('name')),['fldFirstName','chkAgreement','dtStartDate','fldOnly']);
     eq(all(doc,'subform').filter(n=>n.getAttribute('layout')==='lr-tb').length,0);
     let editedTextRejected=false;
     try{Flow.validate(labelledOut.xml.replace('>First name: </text>', '>Different: </text>'), labelledOut.flow);}catch(e){editedTextRejected=e.message.includes('interactiveFieldsPreserved');}
@@ -135,7 +141,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(all(richXML,'caption').length,0);
     eq(all(richXML,'field').length,1);
     eq(all(richXML,'draw').length,1);
-    eq(all(richXML,'field')[0].parentElement.getAttribute('name'),'Row_PersonName');
+    eq(all(richXML,'field')[0].parentElement.getAttribute('name'),'sfPersonNameRow');
     const multi=await make('multi',Array.from({length:20},(_,i)=>para(run('Question '+i+': ')+sdt('Question'+i,'<w:text/>',run('answer')))).join(''));
     const multiXML=parse(await Converter.convert(multi));
     const previous=parse(await Converter.convert(multi,{workbench:false}));
@@ -180,7 +186,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(revised.flow.maintenance.totalNamedObjects,after);
     const direct = (parent,kind) => Array.from(parent.children).filter(c=>c.namespaceURI===xfa&&c.localName===kind);
     const value = node => direct(node,'value')[0].textContent;
-    const personal = all(documentXML,'subform').find(n=>n.getAttribute('name')==='PersonalDetails');
+    const personal = all(documentXML,'subform').find(n=>n.getAttribute('name')==='sfPersonalDetails');
     eq(!!personal,true);
     const headings = direct(personal.parentElement,'subform').flatMap(s=>direct(s,'draw').slice(0,1).map(value));
     eq(headings,['Personal details','Employment history','Declaration']);
@@ -188,16 +194,26 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(mergedText.length,1);
     eq(Array.from(mergedText[0].getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')).map(p=>p.textContent),instructions);
     const inputs = all(documentXML,'field');
-    eq(inputs.map(n=>n.getAttribute('name')),['FullName','Email','Employer']);
+    eq(inputs.map(n=>n.getAttribute('name')),['fldFullName','fldEmail','fldEmployer']);
     eq(inputs.map(n=>direct(n,'bind')[0].getAttribute('ref')),['$record.FullName','$record.Email','$record.Employer']);
     eq(inputs.map(value),['Alex Smith','alex@example.org','Example Ltd']);
     eq(inputs.map(n=>value(direct(n,'caption')[0]).trim()),['Full name','Email','Employer']);
     eq(all(personal,'field').length,2);
     const tables = all(documentXML,'subform').filter(n=>n.getAttribute('layout')==='table');
     eq(tables.length,1);
-    eq(tables[0].getAttribute('name'),'EmploymentHistoryTable');
+    eq(tables[0].getAttribute('name'),'tblEmploymentHistory');
     const outputRows = direct(tables[0],'subform').filter(n=>n.getAttribute('layout')==='row');
     eq(outputRows.map(r=>direct(r,'draw').map(value)),rows);
+    eq(outputRows.map(r=>r.getAttribute('name')),['rowEmploymentHeader','rowEmploymentRecord','rowEmploymentRecord_2']);
+    for(const row of outputRows)eq(direct(row,'draw').map(c=>c.getAttribute('name')),['cellYear','cellJobTitle']);
+    eq(direct(personal,'draw').map(n=>n.getAttribute('name')),['txtPersonalDetailsHeading','txtPersonalDetailsInstructions']);
+    for(const doc of [documentXML,originalXML]){
+      eq(all(doc,'pageArea')[0].getAttribute('name'),'mpDefault');
+      eq(all(doc,'contentArea')[0].getAttribute('name'),'caBodyDefault');
+      eq(all(doc,'subform')[0].getAttribute('name'),'sfApplication');
+      eq(all(doc,'subform').every(n=>/^(?:sf|tbl|row|cell)[A-Z]/.test(n.getAttribute('name'))),true);
+      eq(all(doc,'draw').every(n=>/^(?:txt|cell)[A-Z]/.test(n.getAttribute('name'))),true);
+    }
     eq(outputRows.every(r=>direct(r,'subform').length===0),true);
     const breaks = doc => ['breakBefore','breakAfter'].flatMap(k=>all(doc,k))
       .filter(n=>n.getAttribute('startNew')==='1').map(n=>n.getAttribute('targetType'));
@@ -215,6 +231,8 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     const output=parse(long);
     const draws=all(output,'draw');
     eq(draws.length,60);
+    eq(draws[0].getAttribute('name'),'txtBodyParagraphs1To5');
+    eq(draws.at(-1).getAttribute('name'),'txtBodyParagraphs296To300');
     const paragraphs=draws.map(d=>Array.from(d.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')).map(n=>n.textContent));
     eq(paragraphs.every(block=>block.length===5),true);
     eq(paragraphs.flat(),ordered);
@@ -274,7 +292,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(await sizeCase(styled(24)+styled(25)),[1,1]);
     report('Configurable block size, saved-name boundaries, character budget and formatting budget');
     const repeatDoc=parse(await Converter.convert(repeat));
-    eq(all(repeatDoc,'field')[0].parentElement.getAttribute('name'),'Lines');
+    eq(all(repeatDoc,'field')[0].parentElement.getAttribute('name'),'sfLines');
     const br=type=>'<w:r><w:br w:type="'+type+'"/></w:r>';
     const breakFile=await make('breaks',para(run('One')+br('page')+br('column')+run('Two'))+
       para(br('page'))+para('<w:pPr><w:outlineLvl w:val="0"/></w:pPr>'+run('Review'))+
@@ -282,7 +300,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     const saved=await Converter.convert(breakFile);
     const manual=all(parse(saved),'breakBefore').filter(b=>!b.hasAttribute('target'));
     eq(manual.map(b=>b.getAttribute('targetType')),['pageArea','contentArea','pageArea','pageArea']);
-    eq(manual[2].parentElement.getAttribute('name'),'Review');
+    eq(manual[2].parentElement.getAttribute('name'),'sfReview');
     let missingBreak=false;
     try{Flow.validate(saved.xml.replace(/<breakBefore targetType="contentArea" startNew="1"\s*\/>/,''),saved.flow);}
     catch(e){missingBreak=e.message.includes('manualBreaksPreserved');}
@@ -317,5 +335,88 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(all(parse(await Converter.convert(boundaries)),'draw').length,5);
     await capture(proseFile,prose.xml);
     report('Editable prose, paragraph boundaries, spacing and individual overrides');
+  }
+  {
+    const declaration='<w14:checkbox><w14:checked w14:val="1"/></w14:checkbox>';
+    const choices='<w:dropDownList><w:listItem w:value="Employed"/></w:dropDownList>';
+    const file=await make('registration',
+      para(run('Eligibility requirements: applicants must provide proof of residence.'))+
+      para(sdt('fldFullName','<w:text/>',run('Jane Smith')))+
+      para(sdt('AcceptDeclaration',declaration,run('☒'))+run(' I accept'))+
+      para(sdt('EMPLOYMENT_STATUS',choices,run('Employed')))+
+      para(run('Date of birth: ')+sdt('','<w:date w:fullDate="2000-02-01"/>',run('1 February')))+
+      para(sdt('Text1','<w:alias w:val="Postal code"/><w:text/>',run('AB12')))+
+      para(sdt('postalCode','<w:text/>',run('CD34')))+
+      para(sdt('','<w:text/>',run('SensitiveValue'))));
+    const first=await Converter.convert(file), doc=parse(first);
+    eq(all(doc,'draw').map(n=>n.getAttribute('name')),['txtEligibilityRequirements']);
+    eq(first.flow.inputs.map(n=>n.name),['fldFullName','chkAcceptDeclaration','ddlEmploymentStatus','dtDateOfBirth','fldPostalCode','fldPostalCode_2','fldTextEntry']);
+    const refs=first.flow.inputs.map(n=>n.binding);
+    eq(refs.slice(0,3),['$record.fldFullName','$record.AcceptDeclaration','$record.EMPLOYMENT_STATUS']);
+    eq(refs.slice(4,6),['$record.Text1','$record.postalCode']);
+    eq(first.flow.treeNodes.every(n=>app.Maintain.validName(n.name)&&!/(Field_B_|SensitiveValue|JaneSmith)/i.test(n.name)),true);
+    const profile=app.Maintain.profile(first.flow,first.model);
+    // Simulate a new sibling that would otherwise take the later field's saved name.
+    delete profile.names[first.flow.inputs[4].key];
+    profile.names[first.flow.inputs[5].key]='fldPostalCode';
+    profile.names[first.flow.inputs[3].key]='BirthDateOverride';
+    const second=await Converter.convert(file,{profile});
+    eq(second.flow.inputs.slice(3,6).map(n=>n.name),['BirthDateOverride','fldPostalCode_2','fldPostalCode']);
+    eq(second.flow.inputs.map(n=>n.binding),refs);
+    await capture(file,first.xml);
+    report('Field prefixes, aliases, captions, collisions, saved names and stable bindings');
+  }
+  {
+    const cell=body=>'<w:tc>'+para(body)+'</w:tc>';
+    const file=await make('jobs','<w:tbl><w:tblPr><w:tblCaption w:val="Employment history"/></w:tblPr>'+
+      '<w:tblGrid><w:gridCol w:w="2700"/><w:gridCol w:w="2700"/></w:tblGrid>'+
+      '<w:tr><w:trPr><w:tblHeader/></w:trPr>'+cell(run('Employer name'))+cell(run('Start date'))+'</w:tr>'+
+      '<w:tr>'+cell(sdt('','<w:text/>',run('Example Ltd')))+cell(run('2026'))+'</w:tr></w:tbl>');
+    const jobs=await Converter.convert(file);
+    eq(jobs.flow.treeNodes.filter(n=>['table','row','cell','input'].includes(n.kind)||n.cellParagraph).map(n=>n.name),
+      ['tblEmploymentHistory','rowEmploymentHeader','cellEmployerName','cellStartDate','rowEmploymentRecord','cellEmployerName','fldEmployerName','cellStartDate']);
+    const leader=out=>all(parse(out),'overflow').find(n=>n.hasAttribute('leader')).getAttribute('leader');
+    eq(leader(jobs),'rowEmploymentHeader[0]');
+    const profile=app.Maintain.profile(jobs.flow,jobs.model);
+    profile.names[jobs.flow.treeNodes.find(n=>n.kind==='row').key]='SavedHeader';
+    eq(leader(await Converter.convert(file,{profile})),'SavedHeader[0]');
+    await capture(file,jobs.xml);
+    report('Table captions, repeating header references and untagged inputs in named columns');
+  }
+  {
+    const profile=app.Maintain.profile(combined.flow,combined.model);
+    profile.names[combined.flow.root.key]='EditedRoot';
+    profile.names[combined.flow.sections[0].key]='EditedSection';
+    profile.names[combined.flow.treeNodes.find(n=>n.name==='txtPageNumber').key]='EditedPageNumber';
+    const updated=await Converter.convert(mixed,{profile});
+    const script=all(parse(updated),'script')[0].textContent;
+    eq(script.includes('"draw":"EditedPageNumber"'),true);
+    eq(script.includes('"sectionPath":"EditedRoot.EditedSection"'),true);
+    eq(updated.flow.treeNodes.find(n=>n.kind==='counter').name,'fldCurrentPage');
+    report('Live page counters use final names and paths');
+  }
+  {
+    const source=await make('columns',para(run('Column one'))+
+      '<w:sectPr><w:pgBorders><w:top w:val="single" w:sz="8" w:space="8"/></w:pgBorders>'+
+      '<w:cols w:num="2" w:space="360"/><w:titlePg/></w:sectPr>');
+    const result=await Converter.convert(source),xml=parse(result);
+    const masters=all(xml,'pageArea');
+    eq(masters.map(m=>m.getAttribute('name')),['mpFirst','mpDefault']);
+    eq(all(xml,'contentArea').map(m=>m.getAttribute('name')),['caBodyFirstColumn1','caBodyFirstColumn2','caBodyDefaultColumn1','caBodyDefaultColumn2']);
+    eq(masters.map(m=>all(m,'draw')[0].getAttribute('name')),['drawPageBorder','drawPageBorder']);
+    eq(all(xml,'breakBefore')[0].getAttribute('target'),'#'+masters[0].getAttribute('id'));
+    eq(all(xml,'overflow')[0].getAttribute('target'),'#'+masters[1].getAttribute('id'));
+    report('Master pages, columns and borders use readable names with stable page targets');
+  }
+  {
+    // Exercise Word picture metadata without needing a browser image decoder.
+    const pictures=[
+      {kind:'image',source:'logo',picture:{title:'Company Logo',name:'Picture 2'}},
+      {kind:'image',source:'signature',picture:{name:'Picture 1',alt:'Customer signature'}}
+    ];
+    const flow={objects:pictures,sections:[{index:1,bodyWidth:468,body:pictures,masters:[]}]};
+    app.Maintain.prepare(flow,{title:'Application',sourceMap:{}});
+    eq(pictures.map(n=>n.name),['imgCompanyLogo','imgCustomerSignature']);
+    report('Image objects use Word titles and descriptive alt text ahead of generic picture names');
   }
 }
