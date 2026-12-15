@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>FormSync regression tests</title>
+<style>
+body{max-width:52rem;margin:5rem auto;padding:0 1rem;font:17px/1.6 system-ui;color:#16312c}
+a{color:#126959}li{margin:.4rem 0}pre{white-space:pre-wrap;color:#912322}
+</style>
+<h1>FormSync regression tests</h1>
+<p id="status" role="status">Running offline conversions…</p>
+<ol></ol>
+<pre></pre>
+<a hidden download="FormSync-fixtures.zip">Save the DOCX and XDP test pairs</a>
+<script src="regression.js"></script>
+<script>
+const frame = document.createElement('iframe');
+frame.hidden = true;
+frame.onload = async () => {
+  const status = document.querySelector('#status');
+  try {
+    const app = frame.contentWindow;
+    if(!app.Workbench || app.Workbench.uiVersion !== app.Converter.version)throw Error('Check app initialization.');
+    const zip = new app.JSZip();
+    await runRegression(app, message => {
+      const row = document.createElement('li');
+      row.textContent = 'Passed — '+message;
+      document.querySelector('ol').append(row);
+    }, async (file, xml) => {
+      zip.file(file.name, await file.arrayBuffer());
+      zip.file(file.name.replace(/\.docx$/,'.xdp'), xml);
+    });
+    const link = document.querySelector('a');
+    link.href = URL.createObjectURL(await zip.generateAsync({type:'blob'}));
+    link.hidden = false;
+    status.textContent = 'Passed all checks. Merge and facing-page XDPs are drafts. Adobe rendering remains unverified.';
+    document.body.dataset.result = 'passed';
+  } catch (error) {
+    status.textContent = 'Failed. Serve the repository over localhost so both files share an origin.';
+    document.querySelector('pre').textContent = error.stack || String(error);
+    document.body.dataset.result = 'failed';
+  }
+};
+frame.src='../FormSync.html';
+document.body.append(frame);
+</script>
+</html>
