@@ -35,7 +35,7 @@ frame.onload = async () => {
     status.textContent = 'Passed all checks. Merge and facing-page XDPs are drafts. Adobe rendering remains unverified.';
     document.body.dataset.result = 'passed';
   } catch (error) {
-    status.textContent = 'Failed. Serve the repository over localhost so both files share an origin.';
+    status.textContent = location.protocol === 'file:' ? 'Failed. Serve the repository over localhost so both files share an origin.' : 'A check failed. The message below names the expectation.';
     document.querySelector('pre').textContent = error.stack || String(error);
     document.body.dataset.result = 'failed';
   }

@@ -12,14 +12,15 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   const run = t => '<w:r><w:t xml:space="preserve">'+t+'</w:t></w:r>';
   const para = t => '<w:p>'+t+'</w:p>';
   const sdt = (tag, spec, body) => `<w:sdt><w:sdtPr><w:tag w:val="${tag}"/>${spec}</w:sdtPr><w:sdtContent>${body}</w:sdtContent></w:sdt>`;
-  async function make(name, body, stories={}) {
+  async function make(name, body, stories={}, picture=null) {
     const zip=new JSZip();
-    const types={document:'document.main',settings:'settings',header1:'header',footer1:'footer'};
+    const types={document:'document.main',settings:'settings',header1:'header',footer1:'footer',numbering:'numbering'};
     const parts={document:`<w:document ${ns}><w:body>${body}</w:body></w:document>`,...stories};
     const keys=Object.keys(parts);
-    zip.file('[Content_Types].xml',`<Types xmlns="${ct}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>${keys.map(k=>`<Override PartName="/word/${k}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${types[k]}+xml"/>`).join('')}</Types>`);
+    zip.file('[Content_Types].xml',`<Types xmlns="${ct}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/>${keys.map(k=>`<Override PartName="/word/${k}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${types[k]}+xml"/>`).join('')}</Types>`);
     zip.file('_rels/.rels',`<Relationships xmlns="${rel}"><Relationship Id="doc" Type="${r}/officeDocument" Target="word/document.xml"/></Relationships>`);
-    zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="${rel}">${keys.slice(1).map(k=>`<Relationship Id="${k}" Type="${r}/${types[k]}" Target="${k}.xml"/>`).join('')}</Relationships>`);
+    zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="${rel}">${keys.slice(1).map(k=>`<Relationship Id="${k}" Type="${r}/${types[k]}" Target="${k}.xml"/>`).join('')}${picture?`<Relationship Id="picture" Type="${r}/image" Target="media/picture.png"/>`:''}</Relationships>`);
+    if(picture)zip.file('word/media/picture.png',picture,{base64:true});
     for(const [k,v] of Object.entries(parts))zip.file('word/'+k+'.xml',v);
     return new app.File([await zip.generateAsync({type:'uint8array'})],name+'.docx');
   }
@@ -423,5 +424,179 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     app.Maintain.prepare(flow,{title:'Application',sourceMap:{}});
     eq(pictures.map(n=>n.name),['imgCompanyLogo','imgCustomerSignature']);
     report('Image objects use Word titles and descriptive alt text ahead of generic picture names');
+  }
+  const settings=(mode,extra='')=>({settings:`<w:settings ${ns}><w:compat>${extra}<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${mode}"/></w:compat></w:settings>`});
+  const child=(n,tag)=>Array.from(n.children).find(c=>c.localName===tag);
+  const points=(n,key)=>parseFloat(n?.getAttribute(key)||'0');
+  const near=(got,want,slack=0.6)=>{if(!(Math.abs(got-want)<=slack))throw Error(`Expected about ${want}, got ${got}`);};
+  const named=(doc,tag,name)=>{const n=all(doc,tag).find(e=>e.getAttribute('name')===name);if(!n)throw Error('Missing '+name);return n;};
+  const xhtml='http://www.w3.org/1999/xhtml', embedNS='http://www.xfa.org/schema/xfa-data/1.0/';
+  const arial='<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="20"/></w:rPr>';
+  const text=t=>`<w:r>${arial}<w:t xml:space="preserve">${t}</w:t></w:r>`;
+  {
+    // One Word line stays one line: measured labels, a tab stop and controls of one text line.
+    const doc=parse(await Converter.convert(await make('row',para('<w:pPr><w:tabs><w:tab w:val="left" w:pos="4000"/></w:tabs></w:pPr>'+text('Name ')+
+      sdt('PersonName','<w:text/>',text('Jo'))+`<w:r>${arial}<w:tab/></w:r>`+text('Date ')+sdt('SignedOn','<w:text/>',text('1 May'))),settings(15))));
+    const row=named(doc,'subform','sfPersonNameAndSignedOnRow');
+    eq(row.getAttribute('layout'),'lr-tb');
+    eq(Array.from(row.children).filter(n=>['draw','field'].includes(n.localName)).map(n=>n.getAttribute('name')),['txtNameLabel','fldPersonName','txtDateLabel','fldSignedOn']);
+    const parts=Array.from(row.children).filter(n=>n.hasAttribute('w')).map(n=>points(n,'w'));
+    near(parts.reduce((a,b)=>a+b,0),468,0.1);
+    near(parts[0]+parts[1],200,3); // The second label starts at the tab stop.
+    near(points(named(doc,'field','fldPersonName'),'minH'),12.65,0.05); // The 11pt paragraph mark sets the line.
+    report('Labels, tab stops and controls of one Word line share one row of Word height');
+  }
+  {
+    const sentence=para(text('I, ')+sdt('Declarant','<w:text/>',text('Alex Smith'))+text(', of ')+sdt('Home','<w:text/><w:showingPlcHdr/>',text('your address'))+
+      text(', declare that the information given on this form is correct and complete, and that I will report every change without delay.'));
+    const file=await make('sentence',sentence,settings(15)),doc=parse(await Converter.convert(file));
+    eq(all(doc,'draw').length,1);
+    const fields=all(doc,'field'),spans=Array.from(doc.getElementsByTagNameNS(xhtml,'span')).filter(n=>n.hasAttributeNS(embedNS,'embed'));
+    eq(fields.map(f=>[f.getAttribute('name'),f.getAttribute('presence')]),[['fldDeclarant','hidden'],['fldHome','hidden']]);
+    eq(spans.map(n=>[n.getAttributeNS(embedNS,'embed'),n.getAttributeNS(embedNS,'embedMode')]),fields.map(f=>['#'+f.getAttribute('id'),'formatted']));
+    eq(all(fields[1],'picture')[0].textContent,"null{'your address'}");
+    const separate=parse(await Converter.convert(file,{inlineFields:'fillable'}));
+    eq(all(separate,'field').some(f=>f.hasAttribute('presence')),false);
+    report('A wrapped sentence with controls stays one text object, or gives fillable fields on request');
+  }
+  {
+    const begin=(name,inner)=>`<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="${name}"/><w:enabled/>${inner}</w:ffData></w:fldChar></w:r>`;
+    const code=t=>`<w:r><w:instrText xml:space="preserve"> ${t} </w:instrText></w:r>`,mark=t=>`<w:r><w:fldChar w:fldCharType="${t}"/></w:r>`;
+    const doc=parse(await Converter.convert(await make('legacy',
+      para(run('Name: ')+begin('StaffName','<w:textInput><w:maxLength w:val="30"/></w:textInput>')+code('FORMTEXT')+mark('separate')+run('\u2002\u2002\u2002\u2002\u2002')+mark('end'))+
+      para(begin('Approved','<w:checkBox><w:sizeAuto/><w:checked/></w:checkBox>')+code('FORMCHECKBOX')+mark('end')+run(' Approved'))+
+      para(run('Country: ')+begin('Country','<w:ddList><w:result w:val="1"/><w:listEntry w:val="France"/><w:listEntry w:val="Germany"/></w:ddList>')+code('FORMDROPDOWN')+mark('end')))));
+    const fields=all(doc,'field');
+    eq(fields.map(f=>f.getAttribute('name')),['fldStaffName','chkApproved','ddlCountry']);
+    eq(fields.map(f=>child(f,'value').textContent),['','1','Germany']);
+    eq(all(fields[0],'text').some(t=>t.getAttribute('maxChars')==='30'),true);
+    report('Legacy Word form fields become native fields');
+  }
+  {
+    const box=on=>`<w14:checkbox><w14:checked w14:val="${on}"/></w14:checkbox>`;
+    const choice=para(run('Are you a resident? ')+sdt('ResidentYes',box(1),run('☒'))+run(' Yes  ')+sdt('ResidentNo',box(0),run('☐'))+run(' No'));
+    const cell=(body,w,jc='')=>`<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/></w:tcPr>${para((jc?`<w:pPr><w:jc w:val="${jc}"/></w:pPr>`:'')+body)}</w:tc>`;
+    const edge=k=>`<w:${k} w:val="single" w:sz="8" w:color="000000"/>`;
+    const table='<w:tbl><w:tblPr><w:tblBorders>'+['top','left','bottom','right','insideH','insideV'].map(edge).join('')+'</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="2000"/></w:tblGrid>'+
+      '<w:tr>'+cell(text('Monthly rent'),3000)+cell(sdt('Rent','<w:text/>',text('1,250.00')),2000,'right')+'</w:tr></w:tbl>';
+    const doc=parse(await Converter.convert(await make('cells',choice+table,settings(15))));
+    eq(all(doc,'caption').map(c=>c.textContent.trim()),['Yes','No']);
+    eq(all(doc,'checkButton').map(c=>c.getAttribute('mark')),['cross','cross']);
+    const rent=named(doc,'field','fldRent');
+    eq(rent.parentElement.getAttribute('layout'),'row');
+    eq(rent.parentElement.getAttribute('name'),'rowMonthlyRent');
+    eq(child(rent,'para').getAttribute('hAlign'),'right');
+    eq(all(child(rent,'border'),'edge').map(e=>e.getAttribute('thickness')),['1pt','1pt','1pt','1pt']);
+    near(points(rent,'minH'),13.65,0.05); // One 12.65pt line plus one 1pt rule.
+    report('Tick box captions, fields as table cells, alignment and row height');
+  }
+  {
+    const doc=parse(await Converter.convert(await make('date',para(run('Start: ')+sdt('Start','<w:date w:fullDate="2026-01-15T00:00:00Z"><w:dateFormat w:val="d MMMM yyyy"/><w:lid w:val="en-GB"/></w:date>',run('15 January 2026'))))));
+    const field=all(doc,'field')[0];
+    eq([field.getAttribute('locale'),all(field,'picture')[0].textContent,child(field,'value').textContent],['en_GB','date{D MMMM YYYY}','2026-01-15']);
+    report('Date fields keep the display format and language of Word');
+  }
+  {
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=4;
+    const png=canvas.toDataURL('image/png').split(',')[1],wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',a='http://schemas.openxmlformats.org/drawingml/2006/main';
+    const picture=(id,title)=>`<w:r><w:drawing><wp:inline xmlns:wp="${wp}"><wp:extent cx="1270000" cy="635000"/><wp:docPr id="${id}" name="Picture ${id}" title="${title}"/><a:graphic xmlns:a="${a}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="picture"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+    const doc=parse(await Converter.convert(await make('pictures',
+      para('<w:pPr><w:jc w:val="right"/></w:pPr>'+picture(1,'Company logo'))+
+      para('<w:pPr><w:tabs><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr>'+picture(2,'Letterhead')+'<w:r><w:tab/></w:r>'+run('Form 12')),settings(15),png)));
+    const logo=named(doc,'draw','imgCompanyLogo');
+    near(points(child(logo,'margin'),'leftInset'),368,0.1);near(points(logo,'w'),468,0.1);
+    const line=named(doc,'subform','sfLetterheadLine');
+    eq(Array.from(line.children).filter(n=>n.localName==='draw').map(n=>n.getAttribute('name')),['imgLetterhead','txtForm']);
+    near(points(child(named(doc,'draw','txtForm'),'margin'),'topInset'),50+2.38-12.65,0.3); // The baselines meet.
+    report('Aligned pictures and a letterhead line keep their position without wrappers');
+  }
+  {
+    const border=k=>`<w:${k} w:val="single" w:sz="8" w:space="4" w:color="C00000"/>`;
+    const doc=parse(await Converter.convert(await make('frame',para('<w:pPr><w:pBdr>'+['top','left','bottom','right'].map(border).join('')+'</w:pBdr><w:shd w:val="clear" w:fill="FFEEDD"/></w:pPr>'+run('Call us first'))+para(run('Next')),settings(15))));
+    const draw=named(doc,'draw','txtCallUsFirst');
+    eq(all(doc,'draw').length,2);eq(all(doc,'subform').length,2);
+    near(points(child(child(draw,'border'),'margin'),'leftInset'),-4.5,0.01);
+    near(points(child(draw,'margin'),'leftInset'),0,0.01);
+    report('A framed paragraph is one object with its border outside the text');
+  }
+  {
+    const table='<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>'+para(run('A'))+'</w:tc><w:tc>'+para(run('B'))+'</w:tc></w:tr></w:tbl>';
+    const body=para(run('One'))+table+para('<w:pPr><w:pageBreakBefore/><w:spacing w:before="400"/></w:pPr>'+run('Two'));
+    const widths=async mode=>{
+      const doc=parse(await Converter.convert(await make('mode'+mode,body,settings(mode))));
+      return [all(doc,'subform').find(n=>n.getAttribute('layout')==='table').getAttribute('columnWidths').split(' ').map(parseFloat),points(child(named(doc,'draw','txtTwo'),'margin'),'topInset')];
+    };
+    // Word 2010 and earlier hang the table edge into the margin and keep space at a page top.
+    const [[old],oldSpace]=await widths(14),[[current],space]=await widths(15);
+    near(old,94.6,0.05);near(current,100,0.05);near(oldSpace,20,0.01);near(space,0,0.01);
+    const gap=async extra=>points(child(all(parse(await Converter.convert(await make('gap',para('<w:pPr><w:spacing w:after="200"/><w:jc w:val="center"/></w:pPr>'+run('One'))+para('<w:pPr><w:spacing w:before="300"/></w:pPr>'+run('Two')),settings(15,extra)))),'draw')[0],'margin'),'bottomInset');
+    near(await gap(''),15,0.01);near(await gap('<w:doNotUseHTMLParagraphAutoSpacing/>'),25,0.01);
+    report('Table edge, page-top spacing and paragraph gaps follow the Word compatibility settings');
+  }
+  {
+    // Arial 10pt has a natural line of 11.499pt. The mark uses the same font here.
+    const line=async (spacing,inner=text('Same size'))=>{
+      const doc=parse(await Converter.convert(await make('line',para(`<w:pPr><w:spacing ${spacing}/>${arial}</w:pPr>`+inner),settings(15)))),draw=all(doc,'draw')[0];
+      return [points(child(draw,'para'),'lineHeight'),points(child(draw,'margin'),'bottomInset')];
+    };
+    eq(await line('w:line="240" w:lineRule="auto"'),[11.499,0]);
+    eq(await line('w:line="360" w:lineRule="auto"'),[17.2485,0]);
+    eq(await line('w:line="400" w:lineRule="exact"'),[20,0]);
+    eq(await line('w:line="100" w:lineRule="atLeast"'),[11.499,0]);
+    // One large word in a wrapped paragraph raises one line, not all of them.
+    const [height,excess]=await line('w:line="240" w:lineRule="auto"','<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="48"/></w:rPr><w:t xml:space="preserve">Big </w:t></w:r>'+text('and ordinary words that go on for several lines. '.repeat(8)));
+    near(height,11.499,0.01);near(excess,27.6-11.5,0.1);
+    report('Line heights follow single, multiple, exact and minimum spacing');
+  }
+  {
+    const numbering=`<w:numbering ${ns}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>`+
+      '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num></w:numbering>';
+    const item=(num,t,mark='')=>para(`<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${num}"/></w:numPr>${mark}</w:pPr>`+run(t));
+    const out=await Converter.convert(await make('lists',item(1,'Apples')+item(2,'Pears')+para('<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr><w:del w:id="2" w:author="A"><w:r><w:delText>Gone</w:delText></w:r></w:del>')+item(1,'Plums')+item(3,'Restart'),{...settings(15),numbering}));
+    eq(out.flow.objects.map(o=>o.text.replace('\t',' ')),['1. Apples','2. Pears','3. Plums','1. Restart']);
+    report('List numbers continue across instances, restart on request and skip deleted items');
+  }
+  {
+    const tc=(merge,t,align='')=>`<w:tc><w:tcPr>${merge?`<w:vMerge w:val="${merge}"/>`:''}${align?`<w:vAlign w:val="${align}"/>`:''}</w:tcPr>${para(t?run(t):'')}</w:tc>`;
+    const doc=parse(await Converter.convert(await make('span','<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>'+
+      ['restart','continue','continue'].map((m,i)=>'<w:tr>'+tc(m,i?'':'Contact','center')+tc('','Line '+(i+1))+'</w:tr>').join('')+'</w:tbl>',settings(15))));
+    const contact=named(doc,'draw','cellContact');
+    eq(child(contact,'para').getAttribute('vAlign'),'middle');
+    eq(all(doc,'subform').filter(n=>n.getAttribute('layout')==='table').length,2);
+    eq(all(all(doc,'subform').filter(n=>n.getAttribute('layout')==='table')[1],'text').map(n=>n.textContent),['Line 1','Line 2','Line 3']);
+    report('A centred merged cell sits beside the rows it spans');
+  }
+  {
+    let nested=para(run('Core'));
+    for(let i=0;i<7;i++)nested='<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>'+nested+para('')+'</w:tc></w:tr></w:tbl>';
+    const started=performance.now(),deep=await Converter.convert(await make('deep',nested+para(run('End')),settings(15)));
+    eq(deep.xml.includes('>Core<'),true);
+    if(performance.now()-started>5000)throw Error('Nested tables take too long.');
+    // A comment changes nothing on the page. A field that never ends hides text.
+    await Converter.convert(await make('comment',para('<w:commentRangeStart w:id="1"/>'+run('Reviewed')+'<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r>')));
+    await blocked(await make('unclosed',para(run('Before'))+para('<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF x </w:instrText></w:r>'+run('Swallowed words'))),'SOURCE_TEXT_MISSING');
+    report('Deep nesting converts quickly, comments are harmless and lost text blocks strict export');
+  }
+  {
+    // The acceptance document: a five-page form that mixes the features above.
+    const response=await fetch('fixtures/complex.docx');if(!response.ok)throw Error('Missing tests/fixtures/complex.docx');
+    const file=new app.File([await response.arrayBuffer()],'complex.docx'),out=await Converter.convert(file),doc=parse(out);
+    const drawn=all(doc,'draw').filter(n=>['text','exData'].includes(child(n,'value')?.firstElementChild?.localName)&&child(n,'value').textContent.trim());
+    // No Word paragraph is spread over several text objects.
+    const owners=new Map();for(const o of out.flow.objects)if(o.kind==='text')owners.set(o.paragraphId,(owners.get(o.paragraphId)||0)+1);
+    eq([...owners.values()].every(count=>count===1),true);
+    const source=await JSZip.loadAsync(new app.Uint8Array(await file.arrayBuffer()));
+    const paragraphs=Array.from(XDP.xml(await source.file('word/document.xml').async('string'),'Source').getElementsByTagNameNS(w,'p')).filter(p=>p.textContent.trim()).length;
+    if(drawn.length>paragraphs+12)throw Error(`${drawn.length} text objects for ${paragraphs} paragraphs`);
+    const names=out.flow.treeNodes.map(n=>n.name),generic=names.filter(n=>/BodyBlock|Column\d|TextEntry|Illustration/.test(n));
+    if(generic.length>names.length*0.02)throw Error('Too many generic names: '+generic.slice(0,8));
+    for(const name of ['sfAboutYou','tblIncomeAndCosts','rowStateBenefits','fldHomeAddress','txtDeclarationStatement','imgServiceArea','rowAssessmentHeader'])eq(names.includes(name),true);
+    eq(all(doc,'pageArea').length,4);
+    eq(out.evidence.sourceInventory.missingWords,0);
+    // Tracing data stays out of the template unless requested.
+    eq(all(doc,'extras').length,1);
+    eq(all(parse(await Converter.convert(file,{embedSourceInfo:true})),'extras').length>100,true);
+    await capture(file,out.xml);
+    report(`Five-page acceptance form: ${paragraphs} paragraphs, ${drawn.length} text objects, ${out.flow.inputs.length} fields`);
   }
 }
