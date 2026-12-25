@@ -2254,7 +2254,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    const figure=/^\s*(?:figure|table|chart|map|photo)\s*\d+(?:\.\d+)*\s*[:.–—-]\s*(\S.*)$/i.exec(text);
    if(figure&&openingStem(figure[1]))return name(openingStem(figure[1])+'Caption');
    if(info.bookmarks?.length)return name(nameStem(info.bookmarks[0],'Bookmark'));
-   if(n.emptyPlaceholder||n.empty)return name((section||'Body')+'Spacer');
+   if(n.emptyPlaceholder||n.empty)return name((section||{header:'Header',footer:'Footer'}[parent?.purpose]||'Body')+'Spacer');
    if(parent?.kind==='cell'&&ctx.columnLabel)return name(ctx.columnLabel+'Text');
    if(parent?.kind==='dynamic'&&counterLabel(parent))return name(counterLabel(parent));
    const opening=openingStem(text),topic=gap>=0&&!/[A-Z][a-z]+[A-Z]/.test(opening)?'':opening;
@@ -3336,6 +3336,8 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
   // Estimated number of lines, used only for heights the layout engine cannot tell us in
   // advance: header size, balanced columns and how far a floating object reaches.
   function wrappedLines(rec,width) {
+    // A blank paragraph holds one break token but is a single line.
+    if(rec.emptyPlaceholder)return 1;
     const m=rec.metrics,limit=Math.max(12,width-m.left-m.right-(rec.beside?.left||0)-(rec.beside?.right||0));let lines=1,x=m.indent>0?m.indent:Math.max(m.indent,-m.left);
     for(const t of rec.tokens){
       if(t.type==='line'){lines++;x=0;continue;}
@@ -4032,6 +4034,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         }
         if(n.wrap==='topAndBottom'){item.y=Math.max(0,item.y);n.reserve=item.y+item.h+a.dist.b;y+=n.reserve;return;}
         if(n.wrap!=='square')return;
+        model.issue('FLOAT_WRAP','Text beside a floating object is narrowed by whole paragraphs. It does not wrap line by line.','warning',n.source);
         // Narrow following paragraphs until they pass the lower edge of the object.
         const rightSide=item.x+item.w/2>width/2;let reach=item.y+item.h+a.dist.b;
         for(let i=index+1;i<list.length&&reach>1;i++){
@@ -4206,6 +4209,8 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         }
       }
       collapseSpacing(result);
+      // Two page breaks in a row leave a blank page on purpose.
+      result.forEach((n,i)=>{const next=result[i+1];if(n.kind==='break'&&n.type==='page'&&next?.kind==='break'&&next.type==='page')n.blankPage=true;});
       // Word 2013 and later ignore space before at the top of a page that starts with a break.
       if(model.layoutMode>=15&&depth===0)result.forEach((n,i)=>{if(n.kind==='break'&&result[i+1]?.metrics)result[i+1].metrics.before=0;});
       const prose=merge&&blockSize>1&&depth===0&&part==='word/document.xml'?compactProse(result):result;
@@ -4390,7 +4395,9 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       if(n.kind==='image')return pictureXML(n);
       // A horizontal line object, as Designer writes it (zero height, line value).
       if(n.kind==='rule')return `<draw name="${n.name}" w="${pt(n.w)}" h="0pt">${meta}<value><line><edge thickness="0.5pt"/></line></value></draw>`;
-      if(n.kind==='break')return `<subform name="${n.name||'sfPageBreak'}" layout="tb">${bind}${meta}<breakBefore targetType="${n.type==='column'?'contentArea':'pageArea'}" startNew="1"/></subform>`;
+      if(n.kind==='break')return `<subform name="${n.name||'sfPageBreak'}" layout="tb">${bind}${meta}<breakBefore targetType="${n.type==='column'?'contentArea':'pageArea'}" startNew="1"/>${
+        // A renderer may skip a page without content, so the blank page holds an empty text.
+        n.blankPage?`<draw name="txtBlankPage" w="36pt" minH="12pt"><value><text/></value></draw>`:''}</subform>`;
       if(n.kind==='logical')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${marginXML(n.insetLeft||0,n.insetRight||0,n.purpose==='notes'?12:0,0)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='box'){return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${nodesXML(n.children,library,policy)}</subform>`;}
       if(n.kind==='group'){
@@ -4430,7 +4437,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     };
     return '<?xml version="1.0" encoding="UTF-8"?>\n'+format(doc.documentElement,0)+'\n';
   }
-  const blankCells=flow=>flow.treeNodes.filter(n=>n.kind==='cell'&&!n.children.length).length;
+  const blankCells=flow=>flow.treeNodes.filter(n=>n.kind==='cell'&&!n.children.length||n.blankPage).length;
   function validate(xml,flow){
     const doc=X.xml(xml,'Generated flowed XDP'),ns='http://www.xfa.org/schema/xfa-template/3.3/',draws=Array.from(doc.getElementsByTagNameNS(ns,'draw')),subs=Array.from(doc.getElementsByTagNameNS(ns,'subform'));
     const fields=Array.from(doc.getElementsByTagNameNS(ns,'field'));

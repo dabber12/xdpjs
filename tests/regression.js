@@ -549,6 +549,20 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     report('Line heights follow single, multiple, exact and minimum spacing');
   }
   {
+    // A one-line header with a blank line below it fits above the 1in margin. A tall one pushes the body down.
+    const top=async lines=>{
+      const sect='<w:sectPr><w:headerReference w:type="default" r:id="header1"/><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440" w:header="720" w:footer="720"/></w:sectPr>';
+      const doc=parse(await Converter.convert(await make('header',para(run('Body'))+sect,{...settings(15),header1:`<w:hdr ${ns}>${para(run('Head')).repeat(lines)}${para('')}</w:hdr>`})));
+      return points(all(doc,'contentArea')[0],'y');
+    };
+    near(await top(1),72,0.01);near(await top(4),36+5*12.6489,0.1);
+    report('Only a header taller than the top margin moves the body');
+    const brk=para('<w:r><w:br w:type="page"/></w:r>'),blank=parse(await Converter.convert(await make('blank',para(run('One'))+brk+brk+para(run('Three')))));
+    eq(all(blank,'breakBefore').filter(b=>b.getAttribute('startNew')==='1').length,2);
+    eq(all(blank,'draw').map(d=>d.getAttribute('name')).includes('txtBlankPage'),true);
+    report('Two page breaks in a row keep the blank page');
+  }
+  {
     const numbering=`<w:numbering ${ns}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>`+
       '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num></w:numbering>';
     const item=(num,t,mark='')=>para(`<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${num}"/></w:numPr>${mark}</w:pPr>`+run(t));
