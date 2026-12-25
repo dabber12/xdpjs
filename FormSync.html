@@ -785,7 +785,7 @@ root.SourceModel={SourceNode,node:(tag,cls)=>new SourceNode(tag,cls),text,previe
 
 /* OOXML compatibility preprocessing and explicit layout risk inventory. MIT. */
 (function(root){'use strict';const X=root.XDP,N=X.NS;
-const capabilityNS=new Set([N.w,N.a,N.wp,N.pic,N.r,N.m,N.rel,N.ct,N.cp,N.dc,N.xml,'http://schemas.microsoft.com/office/word/2010/wordprocessingShape']);
+const capabilityNS=new Set([N.w,N.a,N.wp,N.pic,N.r,N.m,N.rel,N.ct,N.cp,N.dc,N.xml,'http://schemas.microsoft.com/office/word/2010/wordprocessingShape','http://schemas.microsoft.com/office/word/2010/wordprocessingGroup']);
 const effects={usePrinterMetrics:'Printer-dependent text measurement changes line and page breaks.',suppressTopSpacing:'Suppresses minimum/exact line spacing at page tops.',suppressSpacingAtTopOfPage:'Suppresses paragraph spacing at page tops.',suppressSpBfAfterPgBrk:'Suppresses paragraph spacing following a page break.',doNotUseHTMLParagraphAutoSpacing:'Controls Word automatic paragraph spacing.',doNotExpandShiftReturn:'Changes justification on manual line-break lines.',useWord2002TableStyleRules:'Changes conditional table style rules.',useWord2010TableStyleRules:'Changes conditional table style rules.',layoutRawTableWidth:'Changes interpretation of raw table widths.',layoutTableRowsApart:'Changes table row layout.',useFELayout:'Changes East Asian layout.',balanceSingleByteDoubleByteWidth:'Changes mixed-script character widths.',adjustLineHeightInTable:'Changes line heights inside tables.',doNotAutofitConstrainedTables:'Changes constrained table AutoFit.',suppressBottomSpacing:'Changes paragraph spacing at page bottoms.',doNotBreakWrappedTables:'Changes wrapped table page breaking.'};
 function preprocess(doc,model,part){
  const visit=(parent,inherited=new Set(),inheritedProcess=[])=>{
@@ -864,7 +864,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
  function read(model,doc){
    const abstracts=new Map(),instances=new Map(),resolved=new Map();
    const collect=(tag,key,map)=>{for(const node of CC(doc?.documentElement,tag)){
-     const id=A(node,key);if(id===null||map.has(id))throw new Error('Missing or duplicate '+tag+' identity.');map.set(id,node);
+     const id=A(node,key);if(id===null)throw new Error('Missing '+tag+' identity.');
+     // Merged files can repeat a definition. Word uses the first one.
+     if(map.has(id)){model.issue('DUPLICATE_NUMBERING','The file defines a list twice ('+tag+' '+id+'). The first definition is used.','warning','word/numbering.xml');continue;}
+     map.set(id,node);
    }};
    collect('abstractNum','abstractNumId',abstracts);collect('num','numId',instances);
    function level(node){
@@ -1049,7 +1052,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
   }
 
   const COSMETIC = /^(PROPERTY_|UNDERLINE_STYLE|TEXT_ALIGNMENT|SHADING_PATTERN|SEGMENTED_CELL_BORDER|PAGE_VERTICAL_ALIGN|NEGATIVE_MARGINS|MIRROR_INDENTS|LOCALE_UNMAPPED|LINE_UNIT_PARAGRAPH_SPACING|LINE_NUMBERS|FLOW_UNDERLINE_COLOR|FLOW_TAB_LEADERS|FLOW_TAB_ALIGNMENT|FLOW_IMAGE_WIDTH|FLOW_LIST_MARKER_ALIGN|FLOATING_TABLE|EMBEDDED_FONTS|DRAWING_EFFECTS|DOCUMENT_GRID|DISTRIBUTED_ALIGNMENT|DIAGONAL_CELL_BORDER|CONDITIONAL_TABLE_GEOMETRY|CONDITIONAL_ROW_GEOMETRY|ROW_TABLE_EXCEPTION_GEOMETRY|CELL_VERTICAL_ALIGN_VALUE|CELL_TEXT_DIRECTION|CELL_FIT_TEXT|BORDER_STYLE|BORDER_EFFECT|CELL_SPACING|CELL_MARGIN_UNIT|AUTO_SPACING|CHARACTER_INDENT|NUMBER_FORMAT|INVALID_TEXT_SCALE|FLOW_MIXED_DOUBLE_STRIKE|AMBIGUOUS_THEME_TRANSFORM|MISSING_STYLE|LINE_BREAK_CLEAR|WORD_UNDERLINE_PREVIEW|FLOW_CELL_NOWRAP|FLOW_SPLIT_PAGE_COUNTER)/;
-  const CC2=n=>n?Array.from(n.children||[]):[];
+  const CC2=n=>n?Array.from(n.children||[]):[],ON2=v=>['1','true','on'].includes(v);
   class DocxModel {
     constructor(zip, name, bytes, packageInfo) {
       this.zip = zip; this.name = name; this.bytes = bytes; this.packageInfo = packageInfo;
@@ -1104,7 +1107,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if(C(pr,'repeatingSection',X.NS.w15)){
         this.hasRepeats=true;
         const items=CC(content,'sdt').filter(n=>C(C(n,'sdtPr'),'repeatingSectionItem',X.NS.w15));
-        if(items.length!==1||CC(content).length!==1||!['body','tc','sdtContent'].includes(node.parentElement?.localName)||!D(content,'p').length||!!CC(C(items[0],'sdtContent'),'tr').length){
+        const rows=CC(C(items[0],'sdtContent'),'tr').length;
+        if(items.length!==1||CC(content).length!==1||!['body','tc','sdtContent',...(rows===1?['tbl']:[])].includes(node.parentElement?.localName)||!D(content,'p').length||rows>1||rows&&node.parentElement.localName!=='tbl'){
           this.issue('REPEAT_STRUCTURE','Use a block repeating section with one template item. Drafts preserve existing items as static groups.','blocker',source);
           return null;
         }
@@ -1635,6 +1639,13 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       p._markHidden=!!mark?.hidden;
       // The mark's own font size sets the height of its line, not the style's size.
       if(mark&&C(direct,'rPr'))p._markFont={family:mark.family,size:mark.size};
+      const frameLayer=[...stylePs,direct].filter(Boolean).map(pr=>C(pr,'framePr')).filter(Boolean).at(-1);
+      if(frameLayer&&!['drop','margin'].includes(A(frameLayer,'dropCap'))){
+        const f=k=>A(frameLayer,k),rel=(v,d)=>({page:'page',margin:'margin',text:d})[v]||d;
+        if(['page','margin','text'].includes(f('vAnchor')||'text')&&(f('x')||f('xAlign')||f('y')||f('yAlign')||f('w')))p._textFrame={sig:new XMLSerializer().serializeToString(frameLayer),w:tw(f('w')),h:tw(f('h')),exact:f('hRule')==='exact',
+          h_:{rel:rel(f('hAnchor'),'column'),align:{inside:'left',outside:'right'}[f('xAlign')]||f('xAlign'),offset:tw(f('x'))},v:{rel:rel(f('vAnchor'),'paragraph'),align:f('yAlign')&&f('yAlign')!=='inline'?f('yAlign'):null,offset:tw(f('y'))},
+          wrap:{none:'none',notBeside:'topAndBottom'}[f('wrap')]||'square',dist:{l:tw(f('hSpace')),r:tw(f('hSpace')),t:tw(f('vSpace')),b:tw(f('vSpace'))}};
+      }
       p._props=props; p._runLayers=paraRuns;p._provenance={paragraph:SourceModel.origin(this,[...this.defaults.p,...tableContext.p||[],...def?.p?[def.p]:[],...stylePs,direct].filter(Boolean)),font:SourceModel.origin(this,paraRuns)}; p.dataset.styleId=styleId || '';
       if(props.outlineLevel===undefined){const heading=this.chain(styleId).map(st=>V(st,'name',A(st,'styleId'))).find(n=>/^heading[ _-]?[1-9]$/i.test(n));if(heading)props.outlineLevel=Number(heading.match(/[1-9]$/)[0])-1;}
       const info=this.sourceMap[id];info.provenance=p._provenance;info.outlineLevel=props.outlineLevel;info.numbering=def?{numId:props.numId,level:props.level||0,format:def.format,pattern:def.text,start:def.start,suffix:def.suff}:null;
@@ -1642,7 +1653,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if (props.keepNext) p.dataset.keepNext='1';
       if (props.keepLines) p.dataset.keepLines='1';
       if (props.contextualSpacing) p.dataset.contextual='1';
-      if (def) {
+      const hiddenItem=p._markHidden&&D(node,'r').every(r=>this.runCSS([...paraRuns,...this.styleProperties(V(C(r,'rPr'),'rStyle'),'rPr').map(node=>({node,isStyle:true})),...[C(r,'rPr')].filter(Boolean).map(node=>({node}))],id)._flow?.hidden);
+      if (def&&!hiddenItem) {
         const {text, def:d} = this.nextNumber(props.numId,props.level || 0), marker = el('span','list-marker');
         marker.dataset.role='list-marker'; marker.dataset.source=id; marker.textContent=text;
         const hanging = props.indent < 0 ? -props.indent : 18;
@@ -1753,6 +1765,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                     span.append(symbol); break;
                   }
                   case 'drawing': {
+                    const grouped=[...content.getElementsByTagName('*')].find(x=>x.localName==='wgp');
+                    if(grouped){const group=await this._shapeGroup(content,grouped,part,id,depth);if(group){span.append(group);break;}}
                     const shapes=[...content.getElementsByTagName('*')].filter(x=>x.localName==='wsp');
                     if(shapes.length===1&&!D(content,'blip').length){
                       const shape=await this._shape(content,shapes[0],part,id,depth);if(shape)span.append(shape);break;
@@ -1762,7 +1776,9 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                   }
                   case 'footnoteReference': case 'endnoteReference': {
                     const type=content.localName.replace('Reference',''),seq=++this.noteSeq[type],label=X.numberLabel(seq,this.noteFormat?.[type]||'decimal');
-                    const mark=el('span');mark.textContent=label;span.append(mark);this.noteRefs.push({type,id:A(content,'id'),label,source:id});break;
+                    // A custom mark follows as ordinary text; Word prints no number then.
+                    const custom=ON2(A(content,'customMarkFollows'));if(custom)this.noteSeq[type]--;
+                    const mark=el('span');mark.textContent=custom?'':label;span.append(mark);this.noteRefs.push({type,id:A(content,'id'),label:custom?'':label,source:id});break;
                   }
                   case 'footnoteRef': case 'endnoteRef': { const mark=el('span'); mark.textContent=this.currentNote?.label||''; span.append(mark); break; }
                   case 'delText': break;
@@ -1846,16 +1862,50 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     async _shape(drawing,shape,part,source,depth){
       const holder=D(drawing,'anchor')[0]||D(drawing,'inline')[0],extent=C(holder,'extent'),w=N(A(extent,'cx'))/12700,h=N(A(extent,'cy'))/12700;
       if(!holder||!(w>0||h>0))return null;
+      const info=this._shapeStyle(shape,w,h);info.name=A(C(holder,'docPr'),'name');info.title=A(C(holder,'docPr'),'title')||A(C(holder,'docPr'),'descr');
+      return this._shapeNode(info,D(shape,'txbxContent')[0],holder.localName==='anchor'?this._anchorOf(holder,part):null,part,source,depth);
+    }
+    _shapeStyle(shape,w,h){
       const kid=(n,name)=>CC2(n).find(c=>c.localName===name),pr=kid(shape,'spPr'),line=kid(pr,'ln'),style=kid(shape,'style'),body=kid(shape,'bodyPr');
       const preset=kid(pr,'prstGeom')?.getAttribute('prst')||'rect',flip=kid(pr,'xfrm')?.getAttribute('flipV')==='1';
       let stroke=this._shapeColor(line),fill=this._shapeColor(pr);
       if(stroke===undefined&&style){const ref=kid(style,'lnRef');if(N(ref?.getAttribute('idx')))stroke=this._shapeColor({children:[{localName:'solidFill',firstElementChild:ref.firstElementChild,getAttribute:()=>null}]});}
       if(fill===undefined&&style){const ref=kid(style,'fillRef');if(N(ref?.getAttribute('idx')))fill=this._shapeColor({children:[{localName:'solidFill',firstElementChild:ref.firstElementChild,getAttribute:()=>null}]});}
       const inset=(k,d)=>body?.hasAttribute(k)?N(body.getAttribute(k))/12700:d;
-      return this._shapeNode({w,h,preset,flip,stroke:stroke||null,strokeWidth:line?.hasAttribute('w')?N(line.getAttribute('w'))/12700:0.75,
-        dash:kid(line,'prstDash')?.getAttribute('val')||'solid',fill:fill||null,name:A(C(holder,'docPr'),'name'),title:A(C(holder,'docPr'),'title')||A(C(holder,'docPr'),'descr'),
-        insets:{left:inset('lIns',7.2),right:inset('rIns',7.2),top:inset('tIns',3.6),bottom:inset('bIns',3.6)},valign:{ctr:'middle',b:'bottom'}[body?.getAttribute('anchor')]||'top'},
-        D(shape,'txbxContent')[0],holder.localName==='anchor'?this._anchorOf(holder,part):null,part,source,depth);
+      return {w,h,preset,flip,stroke:stroke||null,strokeWidth:line?.hasAttribute('w')?N(line.getAttribute('w'))/12700:0.75,
+        dash:kid(line,'prstDash')?.getAttribute('val')||'solid',fill:fill||null,name:null,title:[...shape.getElementsByTagName('*')].find(n=>n.localName==='cNvPr')?.getAttribute('descr')||null,
+        insets:{left:inset('lIns',7.2),right:inset('rIns',7.2),top:inset('tIns',3.6),bottom:inset('bIns',3.6)},valign:{ctr:'middle',b:'bottom'}[body?.getAttribute('anchor')]||'top'};
+    }
+    // A drawing group: every picture and shape keeps its place inside the group.
+    async _shapeGroup(drawing,root,part,source,depth){
+      const holder=D(drawing,'anchor')[0]||D(drawing,'inline')[0],extent=C(holder,'extent'),w=N(A(extent,'cx'))/12700,h=N(A(extent,'cy'))/12700,items=[];
+      const kid=(n,name)=>CC2(n).find(c=>c.localName===name),num=(n,k)=>N(n?.getAttribute(k));
+      if(!(w>0&&h>0))return null;
+      const visit=async(group,map)=>{
+        const frame=kid(kid(group,'grpSpPr'),'xfrm'),off=kid(frame,'off'),ext=kid(frame,'ext'),chOff=kid(frame,'chOff'),chExt=kid(frame,'chExt');
+        const own=group===root?{x:0,y:0,w,h}:map(num(off,'x'),num(off,'y'),num(ext,'cx'),num(ext,'cy'));
+        const sx=num(chExt,'cx')?own.w/num(chExt,'cx'):1/12700,sy=num(chExt,'cy')?own.h/num(chExt,'cy'):1/12700;
+        const inner=(x,y,cx,cy)=>({x:own.x+(x-num(chOff,'x'))*sx,y:own.y+(y-num(chOff,'y'))*sy,w:cx*sx,h:cy*sy});
+        for(const n of CC2(group)){
+          if(n.localName==='grpSp'){await visit(n,inner);continue;}
+          if(!['wsp','pic'].includes(n.localName))continue;
+          const pr=kid(n,'spPr'),x=kid(pr,'xfrm'),at=x?inner(num(kid(x,'off'),'x'),num(kid(x,'off'),'y'),num(kid(x,'ext'),'cx'),num(kid(x,'ext'),'cy')):{x:own.x,y:own.y,w:own.w,h:own.h};
+          let node=null;
+          if(n.localName==='pic'){
+            const blip=[...n.getElementsByTagName('*')].find(k=>k.localName==='blip'),rid=blip&&A(blip,'embed'),data=rid&&await this.image(part,rid);
+            if(data){node=el('span','graphic');const img=el('img');node.dataset.source=source;node.dataset.role='image';const props=[...n.getElementsByTagName('*')].find(k=>k.localName==='cNvPr');
+              img.alt=props?.getAttribute('descr')||props?.getAttribute('name')||'';img.src=data;node._pictureInfo={name:props?.getAttribute('name'),title:props?.getAttribute('title'),alt:img.alt};node.append(img);}
+            else this.issue('PICTURE_NOT_CONVERTED','A picture inside a drawing group could not be read.','blocker',source);
+          }else{
+            node=await this._shapeNode(this._shapeStyle(n,at.w,at.h),D(n,'txbxContent')[0],null,part,source,depth);
+          }
+          if(node){styleAssign(node,{width:at.w+'pt',height:at.h+'pt'});items.push({node,x:at.x,y:at.y,w:at.w,h:at.h});}
+        }
+      };
+      await visit(root,null);if(!items.length)return null;
+      const group=el('span','graphic');group.dataset.source=source;group.dataset.role='drawing-group';group.style.width=w+'pt';group.style.height=h+'pt';
+      group._group=items;group._groupTitle=A(C(holder,'docPr'),'title')||A(C(holder,'docPr'),'descr');group._anchor=holder.localName==='anchor'?this._anchorOf(holder,part):null;
+      return group;
     }
     async _vmlShape(pict,part,source,depth){
       const shape=[...pict.getElementsByTagName('*')].find(n=>n.namespaceURI==='urn:schemas-microsoft-com:vml'&&['shape','rect','roundrect','oval','line'].includes(n.localName));
@@ -1985,6 +2035,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         if(ON(C(trPr,'tblHeader')))tr.dataset.repeatHeader='1';
         if(look.firstRow&&ri===0&&F.conditionalLayers(chain,['firstRow']).length)tr.dataset.labelRow='1';
         if(ON(C(trPr,'cantSplit')))tr.dataset.cantSplit='1';
+        const repeat=this.sourceMap[tr.dataset.source].controls.findLast(c=>c.spec?.kind==='repeat');
+        if(repeat&&trXML.parentElement?.parentElement?.parentElement?.parentElement?.parentElement===node)tr._repeat=repeat;
         const height=C(trPr,'trHeight');if(height){if(A(height,'hRule','atLeast')!=='auto')tr.style.height=tw(A(height,'val'))+'pt';if(A(height,'hRule')==='exact'){tr.dataset.exactHeight='1';this.issue('EXACT_ROW_HEIGHT','An exact Word row height is kept while its content fits. Taller content makes the row grow instead of being cut off.','warning',id);}}
         const rowException=C(trXML,'tblPrEx');if(rowException){for(const p of CC(rowException))if(!['tblBorders','tblCellMar','shd','tblCellSpacing','tblPrExChange'].includes(p.localName))this.issue('ROW_TABLE_EXCEPTION_GEOMETRY','Row-specific table geometry has no implemented native table mapping: '+p.localName+'.','blocker',tr.dataset.source);if(C(rowException,'tblCellSpacing')&&tw(A(C(rowException,'tblCellSpacing'),'w')))this.issue('CELL_SPACING','Nonzero row cell spacing is not implemented.','blocker',tr.dataset.source);this.sourceMap[tr.dataset.source].tableException=new XMLSerializer().serializeToString(rowException);}
         const before=N(V(trPr,'gridBefore')),after=N(V(trPr,'gridAfter')),nextMerging=new Map();
@@ -2045,7 +2097,9 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
           if(ON(C(cellPr,'tcFitText')))this.issue('CELL_FIT_TEXT','Word fit-text cells are not implemented.','blocker',id);
           const context={p:[F.mergeProperties([...base('pPr'),...conditional.map(c=>C(c,'pPr'))])].filter(Boolean),r:[F.mergeProperties([...base('rPr'),...conditional.map(c=>C(c,'rPr'))])].filter(Boolean)};
           // cnfStyle is cached style-provenance metadata, not an additional toggle layer.
-          td._mergeContext=context;td.append(...await this._blocks(CC(tcXML),part,context,depth+1));if(!td.children.length)td.append(el('br'));tr.append(td);
+          const content=await this._blocks(CC(tcXML),part,context,depth+1);
+          if(content.length>1&&content.at(-1).dataset?.emptyParagraph==='true'&&content.at(-2).tagName==='TABLE')content.pop();
+          td._mergeContext=context;td.append(...content);if(!td.children.length)td.append(el('br'));tr.append(td);
           for(let k=0;k<span;k++)if(vm&&A(vm,'val')==='restart')nextMerging.set(colIndex+k,td);colIndex+=span;
         }
         gap(colIndex,after,C(trPr,'wAfter'));merging=nextMerging;body.append(tr);
@@ -2631,12 +2685,12 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    if(parent?.kind==='cell'&&ctx.columnLabel)return name(ctx.columnLabel+'Text');
    if(parent?.kind==='dynamic'&&counterLabel(parent))return name(counterLabel(parent));
    const opening=openingStem(text),topic=gap>=0&&!/[A-Z][a-z]+[A-Z]/.test(opening)?'':opening;
-   if(parent?.kind==='inputRow'){
+   if(parent?.kind==='inputRow'&&parent.role!=='picture-row'){
      const controls=children(parent),next=controls[ctx.index+1],prev=controls[ctx.index-1],field=next?.kind==='input'?next:prev;
      const label=topic||(field?.kind==='input'?fieldStem(field,parent,{...ctx,index:ctx.index+(field===next?1:-1)}):'')||section||'Field';
      return name(label.replace(/Label$/,'')+(next?.kind==='input'?'Label':'Hint'));
    }
-   if(parent?.kind==='pictureLine'&&topic)return name(topic);
+   if((parent?.kind==='pictureLine'||parent?.role==='picture-row')&&topic)return name(topic);
    if(/^(?:title|subtitle)$/i.test(info.styleName||info.paragraphStyle||''))return name(/subtitle/i.test(info.styleName||info.paragraphStyle)?'DocumentSubtitle':'DocumentTitle');
    if(n.role==='caption')return name((topic||section||(parent?.purpose==='captioned-table'?'Table':'Figure'))+'Caption');
    if(n.role==='list-item')return name(topic||(section||'List')+'Item');
@@ -2746,6 +2800,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      case 'document':return 'sf'+nameStem(n.label,'Document');
      case 'section':return 'sf'+ctx.bodyName;
      case 'inputRow':{
+       if(n.role==='picture-row')return 'sf'+pictureStem(n.children.find(c=>c.kind==='image'),ctx)+'Line';
        const lead=children(n)[0],question=lead?.kind==='text'?openingStem(lead.text):'';
        if(question&&children(n).filter(c=>c.kind==='input').length>1)return 'sf'+question+'Row';
        const stems=[];
@@ -2778,7 +2833,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      case 'group':return 'sf'+pictureStem(n.children.find(c=>c.kind==='image')||n,{...ctx,figure:n.caption})+'Figure';
      case 'break':return n.type==='column'?'sfColumnBreak':'sfPageBreak';
      case 'dynamic':return 'sf'+(counterLabel(n)||textObjectName(children(n).at(-1),n,ctx).slice(3).replace(/(?:Statement|Text)$/,'')+'Sentence');
-     case 'float':{const item=n.children[0];return (item.kind==='image'?'sf'+pictureStem(item,ctx):item.kind==='table'?'sf'+describeTable(item,ctx.heading).stem+'Table':'sf'+shapeStem(item,ctx))+'Position';}
+     case 'drawing':return 'sf'+(nameStem(n.label)||section||'')+'Drawing';
+     case 'float':{const item=n.children[0];if(item.kind==='drawing')return 'sf'+(nameStem(item.label)||section||'')+'DrawingPosition';return (item.kind==='image'?'sf'+pictureStem(item,ctx):item.kind==='table'?'sf'+describeTable(item,ctx.heading).stem+'Table':'sf'+shapeStem(item,ctx))+'Position';}
      case 'shape':return (n.children.length?'sf':'draw')+shapeStem(n,ctx);
      case 'columns':return 'sf'+(section||'Text')+'Columns';
      case 'pictureLine':{
@@ -2815,7 +2871,9 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      for(const m of s.masters)for(const area of ['header','footer']){if(grouping)m[area]=groupScope(m[area],s.bodyWidth,model,[],true,workbench);m[area]=wrapCounters(wrapInsets(m[area],s.bodyWidth));if(workbench)m[area]=simplify(m[area]);}
    }
    if(!flow.sections.every((s,i)=>{const after=flatten(s.body);return after.length===rawOrder[i].length&&after.every((n,j)=>n===rawOrder[i][j]);}))throw new Error('Semantic grouping changed source object order.');
-   const nodes=[],keys=new Set(),matched=new Set(),reserved=new Map();
+   const nodes=[],keys=new Set(),matched=new Set(),reserved=new Map(),savedPrints=new Map(),docPrints=new Map();
+   for(const [key,print] of Object.entries(profile?.sourceFingerprints||{})){const id=print+'|'+key.slice(key.lastIndexOf('|'));if(!savedPrints.has(id))savedPrints.set(id,[]);savedPrints.get(id).push(key);}
+   if(profile)for(const info of Object.values(model.sourceMap||{}))docPrints.set(info.fingerprint,(docPrints.get(info.fingerprint)||0)+1);
    const register=(n,parent,depth,scope='body',ctx={index:0})=>{
      const info=sourceInfo(n,model);n.sourceInfo=info;
      if(n.kind==='section'){
@@ -2831,7 +2889,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
        ctx.columnLabel=ctx.table.columns[n.columnIndex]||'';
        n.label=(n.gridGap?'Grid gap ':ctx.columnLabel||'Column '+(n.columnIndex+1))+(n.colSpan>1?' Span '+n.colSpan:'');
      }
-     if(n.kind==='input'||n.control?.spec?.kind==='repeat'){
+     if(n.kind==='input'||n.kind!=='row'&&n.control?.spec?.kind==='repeat'){
        n.fieldStem=fieldStem(n,parent,ctx);
        if(n.kind==='input')n.label=n.spec.alias||n.caption?.text.trim()||n.spec.tag||n.fieldStem;
        else n.label=n.control.alias||n.control.tag||n.fieldStem;
@@ -2848,14 +2906,20 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      // This non-cryptographic fingerprint prevents accidental name reassignment, not tampering.
      const savedFingerprint=profile?.sourceFingerprints?.[key];
      if(name&&n.kind==='text'&&savedFingerprint&&savedFingerprint!==info.fingerprint&&
-        (n.paragraphs||profile.sourceSHA256===model.hash))name=null;
+        (n.paragraphs&&info.identity!=='persistent-source-id'||profile.sourceSHA256===model.hash))name=null;
      if(name&&info.identity==='source-path'&&!(profile.sourceSHA256&&model.hash&&profile.sourceSHA256===model.hash)&&profile.sourceFingerprints?.[key]!==info.fingerprint)name=null;
+     // Without Word's paragraph ids, an insertion moves every later path. Unique content
+     // still identifies an object, as long as neither file repeats it.
+     if(!name&&info.identity==='source-path'&&info.fingerprint&&docPrints.get(info.fingerprint)===1){
+       const moved=savedPrints.get(info.fingerprint+'|'+key.slice(key.lastIndexOf('|')));
+       if(moved&&moved.length===1&&!matched.has(moved[0])&&profile.names[moved[0]]!==undefined){name=profile.names[moved[0]];n.movedFrom=moved[0];}
+     }
      const parentKey=parent?.key||null;
      if(!reserved.has(parentKey))reserved.set(parentKey,new Set());
      const siblings=reserved.get(parentKey);
      if(name){
        // Regrouping can bring two saved names together. The first keeps its name.
-       if(siblings.has(name))name=null;else{matched.add(key);siblings.add(name);}
+       if(siblings.has(name))name=null;else{matched.add(key);if(n.movedFrom)matched.add(n.movedFrom);siblings.add(name);}
      }
      n.name=name||objectName(n,ctx,parent).slice(0,96);
      n.depth=depth;n.parentKey=parentKey;n.groupKeepNext=children(n).length?tailKeep(n):false;nodes.push(n);
@@ -3383,6 +3447,47 @@ if(n.localName==='a'&&!/^(https?:|mailto:|tel:|ftp:)/i.test(n.getAttribute('href
  checks.push({name:'XML parsed',status:'passed'},{name:'Emitted subset grammar, measures, values and references',status:findings.length?'failed':'passed'});
  return {status:findings.some(f=>f.severity==='error')?'failed':'passed',scope:'emitted-XFA-3.3-subset',completeXFASchema:false,checkedElements:elements.length,checks,findings};
 }
+// Compare the words of the source parts with the words of the generated form. This reads the
+// package again and shares no code with the converter, so a parser loss cannot hide.
+function inventory(model,xml){
+ const W=X.NS.w,words=t=>(t.normalize('NFKC').toLowerCase().match(/\p{L}[\p{L}\p{M}]*|\p{N}+/gu)||[]),count=(map,list)=>{for(const w of list)map.set(w,(map.get(w)||0)+1);};
+ const have=new Map(),doc=X.xml(xml,'Inventory');
+ const joined=n=>[...n.childNodes].map(c=>c.nodeType===3?c.data:['p','br','sup','sub'].includes(c.localName)||/xfa-tab-count/.test(c.getAttribute?.('style')||'')?' '+joined(c)+' ':joined(c)).join('');
+ for(const n of doc.getElementsByTagNameNS(NS,'*'))if(['text','exData','picture','date'].includes(n.localName)&&n.parentElement?.localName!=='extras')count(have,words(joined(n)));
+ const missing=new Map(),used=new Set(['word/document.xml','word/footnotes.xml','word/endnotes.xml',...model.sections.flatMap(s=>['headers','footers'].flatMap(k=>Object.values(s[k]||{})))].filter(Boolean));
+ let total=0,found=0;
+ const dated=n=>n.localName==='sdt'&&[...n.children].some(k=>k.localName==='sdtPr'&&[...k.children].some(d=>d.localName==='date'&&d.getAttributeNS(d.namespaceURI,'fullDate')));
+ for(const [part,raw] of model.rawParts){
+  if(!used.has(part))continue;
+  const source=X.xml(raw,part),styles=new Set([...model.styles].filter(([,st])=>[...st.getElementsByTagNameNS('*','vanish')].length).map(([id])=>id));
+  for(const p of source.getElementsByTagNameNS('*','p')){
+   if(X.canonicalNS(p.namespaceURI)!==W)continue;
+   // Skip deleted content and the compatibility copy of a drawing.
+   let skip=false;for(let a=p.parentElement;a&&!skip;a=a.parentElement)skip=a.localName==='Fallback'&&a.parentElement.firstElementChild?.localName==='Choice'||a.localName==='tr'&&[...a.children].some(k=>k.localName==='trPr'&&[...k.children].some(d=>d.localName==='del'))||dated(a);
+   if(skip)continue;
+   let line='';
+   const walk=(n,field)=>{for(const c of n.children){
+    const name=c.localName;
+    if(['del','moveFrom','Fallback','pPr','p','sdtPr','rPr','delText','instrText'].includes(name)&&(name!=='Fallback'||c.parentElement.querySelector(':scope > *')?.localName==='Choice'))continue;
+    if(name==='r'&&X.canonicalNS(c.namespaceURI)===W){const pr=[...c.children].find(k=>k.localName==='rPr');if(pr&&[...pr.children].some(k=>k.localName==='vanish'&&!['0','false','off'].includes(k.getAttributeNS(k.namespaceURI,'val'))||k.localName==='rStyle'&&styles.has(k.getAttributeNS(k.namespaceURI,'val'))))continue;
+     if(pr&&[...pr.children].some(k=>k.localName==='vertAlign')){line+=' ';walk(c);line+=' ';continue;}}
+    // A date control stores a real date. Its month name is produced by the display format.
+    if(dated(c))continue;
+    if(name==='t'&&X.canonicalNS(c.namespaceURI)===W)line+=c.textContent;else if(['tab','br','cr','ptab'].includes(name))line+=' ';else walk(c);
+   }};
+   walk(p);
+   const mark=[...p.children].find(k=>k.localName==='pPr'),style=mark&&[...mark.children].find(k=>k.localName==='pStyle');
+   if(style&&styles.has(style.getAttributeNS(style.namespaceURI,'val')))continue;
+   for(const w of words(line)){
+    total++;const left=have.get(w)||0;
+    if(left>0){have.set(w,left-1);found++;}else missing.set(w,(missing.get(w)||0)+1);
+   }
+  }
+ }
+ // Numbers inside page counters and list labels are regenerated, so digits alone are not a loss.
+ const lost=[...missing].filter(([w])=>!/^\p{N}+$/u.test(w));
+ return {status:lost.length?'review-required':'passed',sourceWords:total,matchedWords:found,missingWords:lost.reduce((a,[,c])=>a+c,0),examples:lost.slice(0,12).map(([w])=>w)};
+}
 function preflight(model){const blockers=[...model.warnings.values()].filter(w=>w.severity==='blocker'&&!w.code.startsWith('POSITIONED_'));return {sourceInterpretation:{status:blockers.length?'blocked':'passed-with-limitations',blockers:blockers.map(w=>w.code),namespaceAware:true,browserLayoutDependency:false},xfaSubset:{status:'not-run',scope:'emitted-XFA-3.3-subset'},adobeCompatibility:{status:'not-run',completeXFAConformance:false},fullXFASchema:{status:'not-run'},wordReferenceRendering:{status:'not-run'},adobeRendering:{status:'not-run'},designerRoundTrip:{status:'not-run'},visualEquality:{status:'not-run'},groupingBoundaries:{status:'not-run',renderedPaginationVerified:false}};}
 function stages(model,flow,xml){return {...preflight(model),maintenance:flow.maintenance,textIntegrity:flow.textIntegrity||{status:'not-run'},paragraphIntegrity:flow.paragraphIntegrity||{status:'not-run'},textSerialization:flow.textSerialization||{status:'not-run'},previewProfile:PreviewProfile.inspect(xml),xfaSubset:flow.xfaSubset||xfa(xml),adobeCompatibility:flow.adobeAudit||AdobeAudit.analyze(xml,{requireFlow:true}),groupingBoundaries:grouping(flow)};}
 function grouping(flow){
@@ -3391,7 +3496,7 @@ function grouping(flow){
  for(let i=0;i<leaves.length-1;i++){const a=leaves[i],b=leaves[i+1];if(!a.node.metrics.keepNext)continue;let k=0;while(k<a.trail.length&&k<b.trail.length&&a.trail[k]===b.trail[k])k++;const left=a.trail[k]||a.node,right=b.trail[k]||b.node;const conveyed=left===a.node?!!a.node.metrics.keepNext:!!left.groupKeepNext;edges.push({from:a.node.name,to:b.node.name,leftBoundary:left.name,rightBoundary:right.name,conveyedToSibling:conveyed,renderedPaginationVerified:false});}}
  return {status:edges.every(e=>e.conveyedToSibling)?'structurally-checked':'review-required',edges,renderedPaginationVerified:false};
 }
-root.Validation={xfa,stages,preflight,grouping};
+root.Validation={inventory,xfa,stages,preflight,grouping};
 })(window);
 
 /* Paragraph conservation at the semantic-source boundary. MIT.
@@ -3802,7 +3907,7 @@ root.Validation={xfa,stages,preflight,grouping};
       const style=inner.find(t=>t.style)?.style||mark,value=model.fieldValue(spec,display);
       const prompt=spec.placeholder&&spec.kind!=='checkButton'?display.trim():'';
       const shown=display.trim()?display:'\u2002'.repeat(5);
-      out.push({type:'input',spec,value,prompt,advance:spec.kind==='checkButton'?style.size*0.92:Math.max(12,textWidth(shown,style)),
+      out.push({type:'input',spec,value,prompt,advance:spec.kind==='checkButton'?style.size*0.92:Math.max(12,textWidth(shown,style)+1),
         // Word greys the prompt, not the answer that replaces it.
         style:spec.placeholder?{...mark,...(spec.typed?{family:spec.typed.family,size:spec.typed.size,bold:spec.typed.bold,italic:spec.typed.italic,color:color(spec.typed.color)||mark.color}:{})}:style});
     }
@@ -3856,7 +3961,7 @@ root.Validation={xfa,stages,preflight,grouping};
     const emptyNative=rec.emptyPlaceholder&&!rec.tokens.some(t=>t.type==='field');
     const native=emptyNative||reasons.length===0&&policy!=='rich';
     if(policy==='native-only'&&!native)throw new Error('Native-only text export stopped: a paragraph needs '+reasons.join(', ')+'. Use Automatic to preserve those properties; no formatting was stripped.');
-    return {kind:native?'native-text':'rich-text',base:native&&!rec.emptyPlaceholder?first:m.base,
+    return {kind:native?'native-text':'rich-text',base:native&&!rec.emptyPlaceholder||styled.length&&styled.every(t=>key(t.style)===key(first))&&!['super','sub'].includes(first.vertical)&&!(first.strikeCount>1)?first:m.base,
       reasons:policy==='rich'?['explicit-rich-profile',...reasons]:reasons};
   }
   let docLocale='en_US';
@@ -4120,21 +4225,46 @@ root.Validation={xfa,stages,preflight,grouping};
       const field=tokens[index],label=tokens[1-index],check=field.spec.kind==='checkButton';
       if((!check&&index===0)||label.type!=='text'||label.href||!label.text.trim()||
          /[\r\n\t]/.test(label.text)||['super','sub'].includes(label.style.vertical))return null;
-      const available=width-m.left-m.right,natural=Math.ceil((textWidth(label.text,label.style)+(/\s$/.test(label.text)?0.2:1))*10)/10;
+      const available=width-m.left-m.right,natural=Math.ceil((textWidth(label.text,label.style)+1)*10)/10;
       if(available-natural<(check?field.advance:48))return null;
       return Object.freeze({text:label.text,style:label.style,source,reserve:Math.max(1,natural),placement:index===1?'left':'right'});
     }
     // A picture and text on one line (a letterhead, for example): the picture keeps its
     // place and the text stays one object whose tab stops start beside the picture.
+    // Frame of a paragraph that is emitted as a row or field instead of a text object.
+    function framePanel(frame,m){
+      const width=side=>frame.sides[side]?.width||0,gap=side=>frame.sides[side]?frame.padding[side.toLowerCase()]+width(side)/2:0;
+      return {before:m.before+gap('Top')+width('Top')/2,after:m.after+gap('Bottom')+width('Bottom')/2,
+        border:edgesXML(frame.sides,frame.fill,{left:frame.left+Math.min(0,m.indent)-gap('Left'),right:frame.right-gap('Right'),top:m.before+width('Top')/2,bottom:m.after+width('Bottom')/2})};
+    }
     // A control occupies one Word line. It can still grow with its content.
     const controlHeight=(style,m)=>{const lh=lineMetrics({metrics:m,tokens:[{type:'text',style}]});return lh.line+lh.extraBelow;};
     async function pictureLine(tokens,m,width,frame,make,context){
       const line=lineLayout(tokens,m,width,model.defaultTab);
       if(!line)return null;
-      const text=tokens.filter(t=>t.type!=='image');
-      for(let i=0;i<tokens.length;i++)if(tokens[i].type==='image'&&tokens.slice(0,i).some(t=>t.type==='text'&&t.text.trim())&&
-        tokens[i+1]&&tokens[i+1].type!=='tab')return null;
+      const text=tokens.filter(t=>t.type!=='image'),plain=text.every(t=>t.type==='text'&&!t.text.trim());
+      const between=tokens.some((t,i)=>t.type==='image'&&tokens.slice(0,i).some(t=>t.type==='text'&&t.text.trim())&&tokens[i+1]&&tokens[i+1].type!=='tab');
       const height=Math.max(...line.items.filter(i=>i.token.type==='image').map(i=>cssPt(i.token.element.style.height)));
+      const box=side=>frame?.sides[side]?frame.padding[side.toLowerCase()]+frame.sides[side].width:0;
+      if(between||plain){
+        // Pictures between words: the parts sit side by side on one flowing line.
+        const parts=[],drop=descent(m.base);
+        for(const item of line.items){
+          if(item.token.type==='image'){const picture=await pictureRecord(item.token,context);parts.push({x:item.x,node:picture,picture:true});}
+          else if(parts.length&&!parts.at(-1).picture)parts.at(-1).tokens.push(item);else parts.push({x:item.x,tokens:[item]});
+        }
+        const nodes=[];
+        for(const [k,part] of parts.entries()){
+          const w=(k+1<parts.length?parts[k+1].x:part.picture?part.x+part.node.w:line.limit)-part.x;
+          if(part.picture){Object.assign(part.node,{slot:Math.max(part.node.w,w),metrics:{...m,left:0,right:0,indent:0,align:'left',before:height-part.node.h,after:0,keepNext:false}});nodes.push(part.node);continue;}
+          const rec=make(part.tokens.map(i=>i.token)),natural=lineMetrics(rec).line;rec.w=Math.max(2,w+(k+1<parts.length?0:0));
+          Object.assign(rec.metrics,{align:'left',left:0,right:0,indent:0,before:Math.max(0,height+drop-natural),after:0,widow:false,padding:{left:0,right:0,top:0,bottom:0},
+            tabs:part.tokens.filter(i=>i.stop).map(i=>({pos:Math.max(0.1,i.x+i.w-part.x),align:'left',leader:i.stop.leader||'none'}))});
+          rec.frame=null;rec.border='';nodes.push(rec);
+        }
+        return {kind:'inputRow',role:'picture-row',source:context.source,w:width,metrics:{...m,before:m.before+box('Top'),after:m.after+box('Bottom')},rowLeft:parts[0].x,children:nodes,paragraphId:null,
+          border:frame?edgesXML(frame.sides,frame.fill,{left:frame.left-box('Left'),right:frame.right-box('Right'),top:m.before,bottom:m.after}):''};
+      }
       const first=line.items.find(i=>i.token.type!=='image'),stops=line.items.filter(i=>i.stop).map(i=>({...i.stop}));
       const rec=make(text),natural=lineMetrics(rec).line,drop=descent((text.find(t=>t.style)||{style:m.base}).style);
       Object.assign(rec.metrics,{align:'left',left:0,right:0,indent:first.token.type==='tab'?0:first.x,before:Math.max(0,height+drop-natural),after:0,tabs:stops,widow:false,padding:{left:0,right:0,top:0,bottom:0}});
@@ -4175,8 +4305,8 @@ root.Validation={xfa,stages,preflight,grouping};
       }
       const contract={id:paragraphContracts.length+1,source,part,section,fragments:[],splitReasons:tokens.filter(t=>['break','image','input'].includes(t.type)).map(t=>t.kind||t.type)};paragraphContracts.push(contract);
       const result=[];let chunk=[],partNo=0,emptyFallback=false;
-      const beside=t=>t.type==='image'&&t.element._anchor&&!t.element._anchor.story&&t.element._anchor.wrap!=='topAndBottom';
-      const drawn=t=>t.type==='image'&&t.element._shape;
+      const beside=t=>t.type==='image'&&t.element._anchor&&!t.element._anchor.story;
+      const drawn=t=>t.type==='image'&&(t.element._shape||t.element._group);
       for(const t of tokens)if(beside(t)||drawn(t))result.push(await floatingObject(t,width,section,part,source));
       for(const t of tokens)if(!drawn(t)&&t.type==='image'&&t.element._anchor?.story){
         const picture=await pictureRecord(t,{model,width:Infinity,record,source,part,section});
@@ -4184,7 +4314,8 @@ root.Validation={xfa,stages,preflight,grouping};
       }
       const inline=tokens.filter(t=>!(t.type==='image'&&(t.element._anchor?.story||beside(t)||drawn(t))));
       const controls=inline.filter(t=>t.type==='input'),alone=inline.length===1;
-      const caption=workbench&&!marker&&!frame?fieldCaption(inline,m,width,source):null;
+      const caption=workbench&&!marker?fieldCaption(inline,m,width,source):null;
+      const panel=frame?framePanel(frame,m):null;
       if(caption)contract.fieldCaptions=[caption];
       const make=chunk=>{
         const metrics={...m,sourceBefore:m.before,sourceAfter:m.after,tabs:m.tabs.map(t=>({...t})),padding:{...m.padding}};
@@ -4213,23 +4344,27 @@ root.Validation={xfa,stages,preflight,grouping};
       const context={model,width:Math.max(1,width-m.left-m.right),record,source,part,section};
       if(m.pageBreakBefore)result.push({kind:'break',type:'page',source});
       const mixedPicture=inline.some(t=>t.type==='image')&&inline.some(t=>t.type==='field'||t.type==='text'&&t.text.trim());
-      if(mixedPicture&&!controls.length&&!marker){
+      const severalPictures=inline.filter(t=>t.type==='image').length>1&&inline.every(t=>t.type==='image'||t.type==='text'&&!t.text.trim());
+      if((mixedPicture||severalPictures)&&!controls.length&&!marker){
         const line=await pictureLine(inline,m,width,frame,make,context);
         if(line){result.push(line);seal();return result;}
       }
       if(mixedPicture)model.issue('FLOW_MIXED_INLINE_IMAGE','A picture inside a wrapped line of text is placed on its own line (XFA text cannot contain pictures); the text before and after it stays in order.','warning',source);
       if(controls.length&&!alone&&!caption&&inline.every(t=>['text','tab','input'].includes(t.type))){
         const ticks=controls.filter(t=>t.spec.kind==='checkButton');
-        const line=frame?null:lineLayout(inline,m,width,model.defaultTab);
-        if(line){Object.assign(line,{source,width,metrics:m,paragraphId:contract.id,contract,captions:workbench});result.push(controlRow(line,make,inputNode));seal();return result;}
-        if(!frame&&ticks.length===1&&controls.length===1&&inline[0]===ticks[0]){
+        const line=lineLayout(inline,m,width,model.defaultTab);
+        if(line){Object.assign(line,{source,width,metrics:m,paragraphId:contract.id,contract,captions:workbench});const row=controlRow(line,make,inputNode);for(const c of row.children)if(c.kind==='text'){c.frame=null;c.border='';}
+          if(panel){row.border=panel.border;row.metrics={...m,before:panel.before,after:panel.after};}
+          result.push(row);seal();return result;}
+        if(ticks.length===1&&controls.length===1&&inline[0]===ticks[0]){
           // A tick box at the start of a wrapped statement: the text is one object that
           // starts after the box, so both the first line and the following lines match Word.
           const box=ticks[0],start=m.left+m.indent,rec=make(inline.slice(1)),field=inputNode(box,box.advance+1);
           Object.assign(rec.metrics,{before:0,after:0,left:0,right:0,align:m.align,indent:0,
             hang:{first:start+box.advance,rest:m.left},tabs:m.tabs.some(t=>Math.abs(t.pos-m.left)<0.01)||m.indent>=0?rec.metrics.tabs:[{pos:m.left,align:'left',leader:'none'},...rec.metrics.tabs]});
           rec.metrics.right=m.right;field.x=start;field.y=0;
-          result.push({kind:'pictureLine',role:'check-line',source,w:width,metrics:m,insets:{t:m.before,b:m.after},border:'',children:[rec,field]});
+          rec.frame=null;rec.border='';
+          result.push({kind:'pictureLine',role:'check-line',source,w:width,metrics:m,insets:{t:panel?panel.before:m.before,b:panel?panel.after:m.after},border:panel?panel.border:'',children:[rec,field]});
           seal();return result;
         }
         if(workbench&&inlineFields==='floating'&&!ticks.length){
@@ -4262,9 +4397,10 @@ root.Validation={xfa,stages,preflight,grouping};
         // A field carries its own margins, vertical spacing and keep rules.
         // Keep its source tag and binding separate from the user-facing caption.
         const field=inputs[0],tick=field.spec.kind==='checkButton';
-        field.metrics=m;
+        field.metrics=panel?{...m,before:panel.before,after:panel.after}:m;
+        if(panel)field.border=panel.border;
         if(caption)field.h=Math.max(field.h,controlHeight(caption.style,m));
-        if(tick)field.w=Math.min(width,m.left+m.right+controls[0].advance+(caption?.reserve||0));
+        if(tick&&!panel)field.w=Math.min(width,m.left+m.right+controls[0].advance+(caption?.reserve||0));
       }
       return result;
     }
@@ -4272,7 +4408,11 @@ root.Validation={xfa,stages,preflight,grouping};
     // object sits in a group without height at its anchor paragraph and draws from there.
     async function floatingObject(t,width,section,part,source){
       const g=t.element,anchor=g._anchor,shape=g._shape,w=cssPt(g.style.width),h=cssPt(g.style.height);let item;
-      if(shape){
+      if(g._group){
+        const children=[];
+        for(const part_ of g._group){const child=await floatingObject({type:'image',element:part_.node},width,section,part,source);Object.assign(child,{x:part_.x,y:part_.y});children.push(child);}
+        item={kind:'drawing',role:'drawing-group',source,w,h,label:g._groupTitle||'',children};
+      }else if(shape){
         const inner=Math.max(12,w-shape.insets.left-shape.insets.right);
         item={kind:'shape',role:'shape',source,shape,w,h,label:shape.title||shape.name||'',children:await blocks(shape.blocks,inner,section,part,1)};
       }else item=await pictureRecord(t,{model,width:Infinity,record,source,part,section});
@@ -4297,6 +4437,7 @@ root.Validation={xfa,stages,preflight,grouping};
           item.y=paged?0:place(0,0,item.h,v.align,v.offset);
           if(paged)model.issue('FLOATING_PAGE_POSITION','An object placed relative to the page is anchored after the first page of its section. It is drawn at its paragraph instead.','warning',n.source);
         }
+        if(n.wrap==='topAndBottom'){item.y=Math.max(0,item.y);n.reserve=item.y+item.h+a.dist.b;y+=n.reserve;return;}
         if(n.wrap!=='square')return;
         // Narrow following paragraphs until they pass the lower edge of the object.
         const rightSide=item.x+item.w/2>width/2;let reach=item.y+item.h+a.dist.b;
@@ -4320,9 +4461,9 @@ root.Validation={xfa,stages,preflight,grouping};
         g.x=g.items[0].x;
         const before=groups[k-1],tab=g.items[0];
         // A field may use the free space up to the tab stop that follows it.
-        if(before?.input&&tab.stop&&(!tab.stop.leader||tab.stop.leader==='none')&&tab.w>1)g.x=tab.x+tab.w-0.5;
-        // Leave a hair of slack so a label never wraps in a renderer that rounds up.
-        if(before&&!before.input&&!/\s$/.test(before.items.at(-1).token.text||' '))g.x+=1;
+        if(before?.input&&tab.stop&&(!tab.stop.leader||tab.stop.leader==='none')&&tab.w>3)g.x=tab.x+tab.w-2;
+        // A label exactly as wide as its text would wrap in a renderer that rounds up.
+        if(before&&!before.input)g.x+=1;
       });
       // The text after a tick box is its caption, so the pair stays one object.
       const captions=[];
@@ -4351,7 +4492,17 @@ root.Validation={xfa,stages,preflight,grouping};
     }
     async function blocks(elements,width,section,part,depth=0,merge=true) {
       if(depth>16)throw new Error('Flow nesting exceeds the safety limit.');const result=[];
-      for(const el of elements){
+      for(let index=0;index<elements.length;index++){
+        const el=elements[index],frame=depth===0&&part==='word/document.xml'?el._textFrame:null;
+        if(frame&&frame.wrap!=='topAndBottom'){
+          // Consecutive paragraphs with the same frame settings share one positioned group.
+          let end=index+1;while(end<elements.length&&elements[end]._textFrame?.sig===frame.sig)end++;
+          const group=elements.slice(index,end);index=end-1;
+          const w=frame.w||Math.min(width,width/2),children=await blocks(group,w,section,part,1),item={kind:'shape',role:'text-frame',source:el.dataset.source,w,h:frame.h||0,x:0,y:0,label:'',children,
+            shape:{preset:'rect',stroke:null,fill:null,strokeWidth:0,dash:'solid',insets:{left:0,right:0,top:0,bottom:0}}};
+          item.h=Math.max(item.h,storyHeight(children,w));
+          result.push({kind:'float',role:'floating-object',source:el.dataset.source,w:width,anchor:{h:frame.h_,v:frame.v,dist:frame.dist},wrap:frame.wrap,children:[item]});continue;
+        }
         if(el.tagName==='P')result.push(...await paragraph(el,width,section,part));
         else if(el.tagName==='TABLE'){
           const source=el.dataset.source,cs=SourceModel.values(el),rows=Array.from(el.tBodies[0]?.rows||[]);
@@ -4416,7 +4567,7 @@ root.Validation={xfa,stages,preflight,grouping};
                 }else {if(vertical)model.issue('FLOW_CELL_VERTICAL_ALIGN','Middle/bottom cell alignment is reproduced only for cells holding a single plain paragraph; other cells are top-aligned.','warning',cell.dataset.source);cells.push(cellNode);}
               }else cells.push(cellNode);
             }
-            rowNodes.push({kind:'row',source:row.dataset.source,repeatHeader:ri===0&&headerCount>0,isLabelRow:row.dataset.labelRow==='1',minH:cssPt(row.style.height),exact:row.dataset.exactHeight==='1',intact:row.dataset.cantSplit==='1',cells});
+            rowNodes.push({kind:'row',source:row.dataset.source,repeatHeader:ri===0&&headerCount>0,isLabelRow:row.dataset.labelRow==='1',minH:cssPt(row.style.height),exact:row.dataset.exactHeight==='1',control:row._repeat,intact:row.dataset.cantSplit==='1',cells});
           }
           // Center/right tables and table indents are positioned with a zero-content inset wrapper.
           for(const row of rowNodes)if(row.exact){
@@ -4571,8 +4722,11 @@ root.Validation={xfa,stages,preflight,grouping};
       const key=(scope?.key||'')+'|'+spec.name;
       const previous=bindings.get(key);
       // Controls that Word maps to the same XML node share one value on purpose.
-      if(previous&&previous.source!==spec.source&&!(spec.mapped&&previous.mapped===spec.mapped))model.issue('DUPLICATE_BINDING','Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.','blocker',spec.source);
-      bindings.set(key,spec);
+      // The same tag in another header, or repeated with the same answer, is one value too.
+      const shared=previous&&previous.spec.kind===spec.kind&&(spec.mapped&&previous.spec.mapped===spec.mapped||previous.part!==n.part||previous.value===n.value&&!!n.value&&spec.kind!=='repeat');
+      if(shared&&!(spec.mapped&&previous.spec.mapped===spec.mapped))model.issue('SHARED_BINDING','Controls with the tag '+spec.name+' share one data value.','warning',spec.source);
+      if(previous&&previous.spec.source!==spec.source&&!shared)model.issue('DUPLICATE_BINDING','Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.','blocker',spec.source);
+      if(!previous)bindings.set(key,{spec,part:n.part,value:n.value});
       n.binding=prefix+spec.name+(spec.kind==='repeat'?'[*]':'');
     }
     result.inputs=result.treeNodes.filter(n=>n.kind==='input');
@@ -4596,17 +4750,18 @@ root.Validation={xfa,stages,preflight,grouping};
       const meta=metaXML(n)+before;
       if(n.kind==='inputRow'){
         const m=n.metrics;
-        return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(m.keepLines,m.keepNext)}${marginXML(n.rowLeft,m.align==='left'?m.right:0,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
+        return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${n.border||''}${keep(m.keepLines,m.keepNext)}${marginXML(n.rowLeft,m.align==='left'?m.right:0,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
       }
-      if(n.kind==='float')return `<subform name="${n.name}" layout="position" w="${pt(n.w)}" h="0pt">${bind}${meta}${keep(true,true)}${nodesXML(n.children,library,policy)}</subform>`;
+      if(n.kind==='float')return `<subform name="${n.name}" layout="position" w="${pt(n.w)}" h="${pt(n.reserve||0)}">${bind}${meta}${keep(true,true)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='shape'){
         const f=n.shape,at=n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'',ink=f.stroke?X.cssColor(f.stroke):null,dash={dash:'dashed',sysDash:'dashed',lgDash:'dashed',dot:'dotted',sysDot:'dotted',dashDot:'dashDot'}[f.dash];
-        const edge=ink?`<edge thickness="${pt(X.round(f.strokeWidth))}"${dash?` stroke="${dash}"`:''}><color value="${ink}"/></edge>`:'<edge presence="hidden"/>',fill=f.fill?`<fill><color value="${X.cssColor(f.fill)}"/></fill>`:'';
+        const edge=ink?`<edge thickness="${pt(X.round(f.strokeWidth))}"${dash?` stroke="${dash}"`:''}><color value="${ink}"/></edge>`:'<edge presence="hidden"/>',fill=f.fill?`<fill><color value="${X.cssColor(f.fill)}"/></fill>`:'',framed=ink||fill;
         if(['line','straightConnector1'].includes(f.preset))return `<draw name="${n.name}"${at} w="${pt(n.w)}" h="${pt(n.h)}">${meta}<value><line${f.flip?' slope="/"':''}>${edge}</line></value></draw>`;
         if(!n.children.length)return `<draw name="${n.name}"${at} w="${pt(n.w)}" h="${pt(n.h)}">${meta}<value>${f.preset==='ellipse'?`<arc>${edge}${fill}</arc>`:`<rectangle>${edge}${f.preset==='roundRect'?`<corner radius="${pt(X.round(Math.min(n.w,n.h)*0.1667))}" join="round"/>`:''}${fill}</rectangle>`}</value></draw>`;
         const i=f.insets;
-        return `<subform name="${n.name}" layout="tb"${at} w="${pt(n.w)}" minH="${pt(n.h)}">${bind}${meta}<border>${edge}${fill}</border>${keep(true)}${marginXML(i.left,i.right,i.top+(n.lead||0),i.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
+        return `<subform name="${n.name}" layout="tb"${at} w="${pt(n.w)}" minH="${pt(n.h)}">${bind}${meta}${framed?`<border>${edge}${fill}</border>`:''}${keep(true)}${marginXML(i.left,i.right,i.top+(n.lead||0),i.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
       }
+      if(n.kind==='drawing')return `<subform name="${n.name}" layout="position"${n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:''} w="${pt(n.w)}" h="${pt(n.h)}">${bind}${meta}${keep(true)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='columns')return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(true)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='pictureLine'){
         const m=n.metrics,i=n.insets;
@@ -4636,6 +4791,7 @@ root.Validation={xfa,stages,preflight,grouping};
         const place=n.floating?` id="${n.fieldId}" presence="hidden"`:(n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'')+` w="${pt(n.w)}" minH="${pt(n.h+above+below)}"`;
         return `<field name="${n.name}"${place}${n.colSpan?` colSpan="${n.colSpan}"`:''}${language&&language!==docLocale?` locale="${language}"`:''}${f.locked?' access="readOnly"':''}><bind match="dataRef" ref="${esc(n.binding)}"/>${meta}${assist('',f.alias||n.caption?.text.trim()||'')}<ui>${ui}</ui>${baseFont(n.style)}${para}<value><${type}${f.maxChars?` maxChars="${f.maxChars}"`:''}>${esc(n.value)}</${type}></value>${extra}${choices}${caption}${layout}</field>`;
       }
+      if(n.kind==='row'&&n.control)return `<subform name="${n.name}" layout="row"${n.h?` h="${pt(n.h)}"`:n.minH?` minH="${pt(n.minH)}"`:''}><bind match="dataRef" ref="${esc(n.binding)}"/><occur min="1" initial="1" max="-1"/>${meta}${keep(n.intact)}${nodesXML(n.cells,library,policy)}</subform>`;
       if(n.control?.spec?.kind==='repeat')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}"><bind match="dataRef" ref="${esc(n.binding)}"/><occur min="1" initial="1" max="-1"/>${meta}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='text')return paragraphXML(n,library,policy);
       if(n.kind==='image')return pictureXML(n);
@@ -4816,8 +4972,8 @@ root.Validation={xfa,stages,preflight,grouping};
         const pad=n.box?n.box.insets.t+n.box.insets.b:m.before+m.after+m.padding.top+m.padding.bottom;
         h+=pad+lines*lh.line+lh.extraBelow+(m.spacingBefore||0)+(m.spacingAfter||0);
       }else if(n.kind==='image'){const i=pictureInsets(n);h+=n.h+i.t+i.b;}
-      else if(n.kind==='float')continue;
-      else if(n.kind==='shape')h+=n.h;
+      else if(n.kind==='float')h+=n.reserve||0;
+      else if(n.kind==='shape'||n.kind==='drawing')h+=n.h;
       else if(n.kind==='pictureLine')h+=n.insets.t+n.insets.b+Math.max(...n.children.map(c=>(c.y||0)+storyHeight([c],n.w)));
       else if(n.kind==='input')h+=n.h+(n.metrics?n.metrics.before+n.metrics.after:0);
       else if(n.kind==='inputRow')h+=n.metrics.before+n.metrics.after+Math.max(...n.children.map(c=>storyHeight([c],c.w)));
@@ -4898,16 +5054,22 @@ root.Validation={xfa,stages,preflight,grouping};
 })(window);
 </script><script>/* Public no-preview API. Parsing uses XML DOM; no HTML element/style/layout required. */
 (function(root){'use strict';
+function checkInventory(model,xml){
+ const result=model.textInventory=Validation.inventory(model,xml);
+ if(result.missingWords)model.issue('SOURCE_TEXT_MISSING',result.missingWords+' word(s) of the Word file do not appear in the form, for example: '+result.examples.slice(0,6).join(', ')+'.','blocker');
+ return result;
+}
 async function convert(file,{strict=true,workbench=true,inlineFields='floating',embedSourceInfo=false,maxParagraphsPerBlock,grouping=true,sharedStyles=false,textEncoding='auto',profile=null,overrides=null,fontFaces=[],timeStamp=null}={}){
  const model=await DocxModel.load(file),flow=await Flow.build(model,{workbench,inlineFields,embedSourceInfo,maxParagraphsPerBlock,grouping,sharedStyles,profile,textEncoding,overrides});flow.fontFaces=fontFaces;
  if(overrides){const audit=Regeneration.applyOverrides(flow,overrides);if(audit.conflicts.length||audit.unmatched.length)throw Object.assign(new Error('Override profile conflicts with source; no override changes were applied.'),{overrideAudit:audit});}
  const xml=Flow.createXDP(flow,{hash:model.hash,timeStamp}),fonts=Typography.audit(flow,fontFaces);
  const missing=fonts.filter(f=>f.missingCodepoints?.length);if(missing.length)model.issue('FONT_MISSING_GLYPHS','An inspected local font face lacks required source glyphs.','blocker');
+ checkInventory(model,xml);
  const evidence=Validation.stages(model,flow,xml);evidence.fonts={faces:fonts,adobeAvailability:'not-verified'};evidence.capabilities=Capabilities.registry();flow.validation=evidence;
  if(strict&&(evidence.sourceInterpretation.status==='blocked'||evidence.xfaSubset.status==='failed'||missing.length))throw Object.assign(new Error('Strict conversion blocked. Inspect error.evidence for unsupported features or invalid mappings.'),{evidence});
  return {model,flow,xml,evidence,semantic:Regeneration.manifest(flow),sourceModel:{format:'docx-xdp-source-model',version:1,units:'points; source raw units retained in provenance',sourceSHA256:model.hash,language:model.language,locale:model.locale,compatibility:model.compatibility,branchSelections:model.compatibilitySelections,sections:flow.sourceSections}};
 }
-root.Converter={convert,version:root.XDP.VERSION};
+root.Converter={checkInventory,convert,version:root.XDP.VERSION};
 })(window);
 
 /* Minimal offline UI, version 9.2 (see the version notes in the conversion modules).
