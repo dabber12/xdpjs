@@ -342,11 +342,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
     return out;
   }
-  // XFA tab leaders follow XSL-FO leader patterns: dots, rule, or use-content("…").
+  // Leader patterns are dots, rule or use-content("…"). Adobe's scripting reference writes
+  // them as "left leader (rule(solid 0.5pt)) 4in", with a space before the pattern.
   const leaders={dot:'dots',hyphen:'use-content("-")',underscore:'rule',middleDot:'use-content("·")',heavy:'rule'};
   function tabStop(t){
     const align={num:'left',start:'left',end:'right'}[t.align]||t.align||'left';
-    return `${align}${leaders[t.leader]?' leader('+leaders[t.leader]+')':''} ${X.pt(t.pos)}`;
+    return `${align}${leaders[t.leader]?' leader ('+leaders[t.leader]+')':''} ${X.pt(t.pos)}`;
   }
   function locale(language) {
     // XFA uses underscore-separated locale identifiers. Do not guess a region.
@@ -4032,6 +4033,9 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
           item.y=paged?0:place(0,0,item.h,v.align,v.offset);
           if(paged)model.issue('FLOATING_PAGE_POSITION','An object placed relative to the page is anchored after the first page of its section. It is drawn at its paragraph instead.','warning',n.source);
         }
+        // XFA does not guarantee negative coordinates. A picture in the page margin moves to
+        // the master of that page, where its page position can be written directly.
+        if(firstPage&&item.kind==='image'&&(item.x<-0.01||y+item.y<-0.01))item.at={x:left+item.x,y:bodyTop+y+item.y};
         if(n.wrap==='topAndBottom'){item.y=Math.max(0,item.y);n.reserve=item.y+item.h+a.dist.b;y+=n.reserve;return;}
         if(n.wrap!=='square')return;
         model.issue('FLOAT_WRAP','Text beside a floating object is narrowed by whole paragraphs. It does not wrap line by line.','warning',n.source);
@@ -4264,6 +4268,13 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         if(model.layoutMode>=15&&i>0&&!continuous){const top=body[0]?.kind==='box'?body[0].children[0]:body[0];if(top?.metrics)top.metrics.before=0;}
         const geometry=plan.masters[0].geometry;
         placeFloats(body,bodyWidth,{...s,left:geometry.left,right:geometry.right},s.top,!continuous);
+        const marginPictures=[];
+        if(!plan.qualified)for(let k=body.length-1;k>=0;k--){
+          const item=body[k].kind==='float'?body[k].children[0]:null;
+          if(item?.at){item.anchor=body[k].anchor;item.role='floating-picture';marginPictures.unshift(item);body.splice(k,1);}
+        }
+        // The picture belongs to one page, so that page needs a master of its own.
+        if(marginPictures.length&&plan.masters[0].type!=='first')plan.masters.unshift({...plan.masters[0],type:'first'});
         if(inFlow&&cols>1){
           // Word balances the columns when the text goes on below them. Otherwise it fills
           // the first column before the next one.
@@ -4300,6 +4311,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
             sourceSections.at(-1).stories=sourceSections.at(-1).stories||[];sourceSections.at(-1).stories.push({type:master.type,area,part:path,blocks:e.map(SourceModel.snapshotNode)});master[area]=await blocks(e,fullWidth,i+1,path);
             for(const f of floats.splice(0)){f.area=area;(master.floats||(master.floats=[])).push(f);}
           }
+          if(master.type==='first'&&marginPictures.length)(master.floats||(master.floats=[])).push(...marginPictures.splice(0));
           masters.push(master);
         }
         sections.push({index:i+1,inset:(inset.left>0.01||inset.right>0.01)&&(cols===1||continuous)?inset:null,region:cols===1||continuous?region:null,width:s.width,height:s.height,bodyWidth,fullWidth,columns:{widths:continuous&&inFlow?[fullWidth]:colWidths,gap:s.columnGap},continuous,geometry:s,pagination:plan.relation,qualified:plan.qualified,body,masters,draws:all.slice(start)});
@@ -4584,6 +4596,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
   }
   // Page coordinates of a floating header/footer picture from its Word anchor.
   function floatPosition(f,g,frame) {
+    if(f.at)return {x:Math.max(0,f.at.x),y:Math.max(0,f.at.y)};
     const a=f.anchor||{},W=g.width,H=g.height;
     const axis=(spec,size,horizontal)=>{
       const rel=spec?.rel||(horizontal?'column':'paragraph');let base,span;

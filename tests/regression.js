@@ -511,6 +511,20 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     report('Aligned pictures and a letterhead line keep their position without wrappers');
   }
   {
+    // A logo that Word anchors to the page, above the text, has page coordinates on the first master.
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=4;
+    const wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',a='http://schemas.openxmlformats.org/drawingml/2006/main';
+    const logo=`<w:r><w:drawing><wp:anchor xmlns:wp="${wp}" behindDoc="0"><wp:positionH relativeFrom="page"><wp:align>center</wp:align></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>190500</wp:posOffset></wp:positionV><wp:extent cx="1905000" cy="635000"/><wp:wrapNone/><wp:docPr id="3" name="Picture 3" title="Council crest"/><a:graphic xmlns:a="${a}"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="picture"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`;
+    const doc=parse(await Converter.convert(await make('crest',para(logo+run('Dear resident'))+para('<w:pPr><w:tabs><w:tab w:val="left" w:leader="underscore" w:pos="4000"/></w:tabs></w:pPr>'+run('Signed')+'<w:r><w:tab/></w:r>'),settings(15),canvas.toDataURL('image/png').split(',')[1])));
+    const crest=named(doc,'draw','imgCouncilCrest');
+    eq(crest.parentElement.getAttribute('name'),'mpFirst');
+    eq(['x','y','w','h'].map(k=>points(crest,k)),[231,15,150,50]);
+    eq(all(doc,'pageArea').map(p=>all(p,'draw').length),[1,0]);
+    // Adobe's documented form has a space between the keyword and the pattern.
+    eq(child(named(doc,'draw','txtSigned'),'para').getAttribute('tabStops'),'left leader (rule) 200pt');
+    report('A logo in the page margin sits on the first master, and tab leaders use the documented syntax');
+  }
+  {
     const border=k=>`<w:${k} w:val="single" w:sz="8" w:space="4" w:color="C00000"/>`;
     const doc=parse(await Converter.convert(await make('frame',para('<w:pPr><w:pBdr>'+['top','left','bottom','right'].map(border).join('')+'</w:pBdr><w:shd w:val="clear" w:fill="FFEEDD"/></w:pPr>'+run('Call us first'))+para(run('Next')),settings(15))));
     const draw=named(doc,'draw','txtCallUsFirst');
