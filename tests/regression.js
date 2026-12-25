@@ -21,7 +21,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     zip.file('_rels/.rels',`<Relationships xmlns="${rel}"><Relationship Id="doc" Type="${r}/officeDocument" Target="word/document.xml"/></Relationships>`);
     zip.file('word/_rels/document.xml.rels',`<Relationships xmlns="${rel}">${keys.slice(1).map(k=>`<Relationship Id="${k}" Type="${r}/${types[k]}" Target="${k}.xml"/>`).join('')}</Relationships>`);
     for(const [k,v] of Object.entries(parts))zip.file('word/'+k+'.xml',v);
-    return new File([await zip.generateAsync({type:'uint8array'})],name+'.docx');
+    return new app.File([await zip.generateAsync({type:'uint8array'})],name+'.docx');
   }
   async function blocked(file, code){
     try{await Converter.convert(file);}
@@ -98,7 +98,8 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   const merge=await make('merge',table('Preserve me'));
   await blocked(merge,'MERGE_CONTINUATION_CONTENT');
   const merged=await Converter.convert(merge,{strict:false});
-  eq(all(parse(merged),'draw').some(n=>all(n,'value')[0].textContent==='Preserve me'),true);
+  // Both source paragraphs share the starting cell's object, each as its own paragraph.
+  eq(all(parse(merged),'draw').map(n=>Array.from(n.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','p')).map(p=>p.textContent)).find(t=>t.length),['First','Preserve me']);
   await capture(merge,merged.xml);
   report('Ordinary merges and strict/draft handling of continuation content');
   const sect='<w:sectPr><w:headerReference w:type="even" r:id="header1"/><w:footerReference w:type="even" r:id="footer1"/></w:sectPr>';
@@ -112,7 +113,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
   even.forEach((page,i)=>{
     eq(page.getAttribute('name'),'mpEvenSection'+(i+1));
     eq(all(page,'subform').map(n=>n.getAttribute('name')),['sfHeaderEvenSection'+(i+1),'sfFooterEvenSection'+(i+1)]);
-    eq(all(page,'draw').map(n=>n.getAttribute('name')),['txtHeaderText','txtFooterText']);
+    eq(all(page,'draw').map(n=>n.getAttribute('name')),['txtEvenHeader','txtEvenFooter']);
   });
   await capture(facing,draft.xml);
   report('Multi-section facing masters and strict parity guard');
@@ -154,8 +155,9 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     const mixedXML=parse(await Converter.convert(fieldMixed));
     eq(all(mixedXML,'field').length,1);
     eq(all(mixedXML,'caption').length,1);
-    eq(all(mixedXML,'field')[0].getAttribute('minH'),'32pt');
-    eq(all(all(mixedXML,'field')[0],'margin')[0].getAttribute('topInset'),'14pt');
+    // One 11pt Times line (12.649pt) plus 14pt space before. Fields are as tall as Word's line.
+    eq(all(mixedXML,'field')[0].getAttribute('minH'),'26.6489pt');
+    eq(Array.from(all(mixedXML,'field')[0].children).find(n=>n.localName==='margin').getAttribute('topInset'),'14pt');
     eq(all(all(mixedXML,'field')[0],'keep')[0].getAttribute('next'),'contentArea');
     report('Mixed-format labels, a 20-field questionnaire and field spacing');
   }
@@ -374,7 +376,7 @@ async function runRegression(app, report = console.log, capture = () => {}) {
       '<w:tr>'+cell(sdt('','<w:text/>',run('Example Ltd')))+cell(run('2026'))+'</w:tr></w:tbl>');
     const jobs=await Converter.convert(file);
     eq(jobs.flow.treeNodes.filter(n=>['table','row','cell','input'].includes(n.kind)||n.cellParagraph).map(n=>n.name),
-      ['tblEmploymentHistory','rowEmploymentHeader','cellEmployerName','cellStartDate','rowEmploymentRecord','cellEmployerName','fldEmployerName','cellStartDate']);
+      ['tblEmploymentHistory','rowEmploymentHeader','cellEmployerName','cellStartDate','rowEmploymentRecord','fldEmployerName','cellStartDate']);
     const leader=out=>all(parse(out),'overflow').find(n=>n.hasAttribute('leader')).getAttribute('leader');
     eq(leader(jobs),'rowEmploymentHeader[0]');
     const profile=app.Maintain.profile(jobs.flow,jobs.model);
@@ -390,10 +392,11 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     profile.names[combined.flow.treeNodes.find(n=>n.name==='txtPageNumber').key]='EditedPageNumber';
     const updated=await Converter.convert(mixed,{profile});
     const script=all(parse(updated),'script')[0].textContent;
-    eq(script.includes('"draw":"EditedPageNumber"'),true);
-    eq(script.includes('"sectionPath":"EditedRoot.EditedSection"'),true);
+    // An ordinary counter refers to no object by name, so renaming cannot stop it.
+    eq(script,'this.rawValue = xfa.layout.absPage(this.parent) + 1;');
+    eq(updated.flow.treeNodes.some(n=>n.name==='EditedPageNumber'),true);
     eq(updated.flow.treeNodes.find(n=>n.kind==='counter').name,'fldCurrentPage');
-    report('Live page counters use final names and paths');
+    report('Live page counters survive renaming');
   }
   {
     const source=await make('columns',para(run('Column one'))+
@@ -405,7 +408,9 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     eq(all(xml,'contentArea').map(m=>m.getAttribute('name')),['caBodyFirstColumn1','caBodyFirstColumn2','caBodyDefaultColumn1','caBodyDefaultColumn2']);
     eq(masters.map(m=>all(m,'draw')[0].getAttribute('name')),['drawPageBorder','drawPageBorder']);
     eq(all(xml,'breakBefore')[0].getAttribute('target'),'#'+masters[0].getAttribute('id'));
-    eq(all(xml,'overflow')[0].getAttribute('target'),'#'+masters[1].getAttribute('id'));
+    // The first-page master is used once. The page set then continues with the default one.
+    eq(masters.map(m=>all(m,'occur')[0].getAttribute('max')),['1','-1']);
+    eq(all(xml,'overflow').length,0);
     report('Master pages, columns and borders use readable names with stable page targets');
   }
   {

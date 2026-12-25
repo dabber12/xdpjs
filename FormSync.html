@@ -203,7 +203,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (unpacked > LIMITS.part || expanded > LIMITS.expanded) throw new Error('DOCX expanded size exceeds safety limits.');
       p += 46 + n + extra + comment;
     }
-    if (!names.has('word/document.xml') || !names.has('[Content_Types].xml')) throw new Error('The package is not a Word DOCX document.');
+    if (![...names].some(n=>/^word\/[^/]+\.xml$/.test(n)) || !names.has('[Content_Types].xml')) throw new Error('The package is not a Word DOCX document.');
     return {entries: count, expandedBytes: expanded};
   }
   // Portable SHA-256 for file/about:blank contexts without WebCrypto. Not used for signatures.
@@ -542,6 +542,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    const name=/^[A-Za-z_][A-Za-z0-9_]{0,95}$/;
    if(!name.test(c.draw)||!c.sectionPath.split('.').every(n=>name.test(n))||!c.restartPath.split('.').every(n=>name.test(n)))throw new Error('Invalid generated counter reference.');
    if(!['PAGE','NUMPAGES','SECTIONPAGES'].includes(c.type)||!['decimal','decimalZero','upperRoman','lowerRoman','upperLetter','lowerLetter'].includes(c.format)||!Number.isInteger(c.start)||c.start<0||c.start>1000000)throw new Error('Invalid counter configuration.');
+   // The parent group holds this field and its text. No object name is needed, so renaming
+   // objects in Designer cannot break an ordinary page number.
+   if(c.format==='decimal'&&c.type==='NUMPAGES')return 'this.rawValue = xfa.layout.absPageCount();';
+   if(c.format==='decimal'&&c.type==='PAGE'&&!c.restarts)return `this.rawValue = xfa.layout.absPage(this.parent) + ${c.start};`;
    return `// Generated DOCX-XDP local page counter v1. No source code is executed.\n(function () {\n  var cfg = ${JSON.stringify(c)};\n  var value, anchor, first, target = this.parent.resolveNode(cfg.draw);\n  if (!target) return;\n  if (cfg.type === "NUMPAGES") value = xfa.layout.absPageCount();\n  else if (cfg.type === "SECTIONPAGES") {\n    anchor = xfa.form.resolveNode(cfg.sectionPath);\n    if (!anchor) return;\n    value = xfa.layout.absPageSpan(anchor);\n  } else {\n    anchor = xfa.form.resolveNode(cfg.restartPath);\n    if (!anchor) return;\n    first = xfa.layout.absPage(anchor);\n    value = xfa.layout.absPage(target);\n    if (first < 0 || value < 0) return;\n    value = value - first + cfg.start;\n  }\n  if (!isFinite(value) || value < 0) return;\n  value = Math.floor(value);\n  var out = String(value), n = value, i;\n  if (cfg.format === "decimalZero" && value < 10) out = "0" + out;\n  if (/Roman$/.test(cfg.format) && value > 0 && value < 4000) {\n    var amounts = [1000,900,500,400,100,90,50,40,10,9,5,4,1];\n    var letters = ["M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I"];\n    out = "";\n    for (i = 0; i < amounts.length; i++) while (n >= amounts[i]) { out += letters[i]; n -= amounts[i]; }\n    if (cfg.format === "lowerRoman") out = out.toLowerCase();\n  } else if (/Letter$/.test(cfg.format) && value > 0) {\n    out = "";\n    while (n > 0) { n--; out = String.fromCharCode(65 + n % 26) + out; n = Math.floor(n / 26); }\n    if (cfg.format === "lowerLetter") out = out.toLowerCase();\n  }\n  // Idempotent: no forced relayout and no assignment when already current.\n  if (String(this.rawValue) !== out) this.rawValue = out;\n}).call(this);`;
  }
  // XFA page parity is physical-sheet parity. The native facing-page mapping is
@@ -781,7 +785,7 @@ root.SourceModel={SourceNode,node:(tag,cls)=>new SourceNode(tag,cls),text,previe
 
 /* OOXML compatibility preprocessing and explicit layout risk inventory. MIT. */
 (function(root){'use strict';const X=root.XDP,N=X.NS;
-const capabilityNS=new Set([N.w,N.a,N.wp,N.pic,N.r,N.m,N.rel,N.ct,N.cp,N.dc,N.xml]);
+const capabilityNS=new Set([N.w,N.a,N.wp,N.pic,N.r,N.m,N.rel,N.ct,N.cp,N.dc,N.xml,'http://schemas.microsoft.com/office/word/2010/wordprocessingShape']);
 const effects={usePrinterMetrics:'Printer-dependent text measurement changes line and page breaks.',suppressTopSpacing:'Suppresses minimum/exact line spacing at page tops.',suppressSpacingAtTopOfPage:'Suppresses paragraph spacing at page tops.',suppressSpBfAfterPgBrk:'Suppresses paragraph spacing following a page break.',doNotUseHTMLParagraphAutoSpacing:'Controls Word automatic paragraph spacing.',doNotExpandShiftReturn:'Changes justification on manual line-break lines.',useWord2002TableStyleRules:'Changes conditional table style rules.',useWord2010TableStyleRules:'Changes conditional table style rules.',layoutRawTableWidth:'Changes interpretation of raw table widths.',layoutTableRowsApart:'Changes table row layout.',useFELayout:'Changes East Asian layout.',balanceSingleByteDoubleByteWidth:'Changes mixed-script character widths.',adjustLineHeightInTable:'Changes line heights inside tables.',doNotAutofitConstrainedTables:'Changes constrained table AutoFit.',suppressBottomSpacing:'Changes paragraph spacing at page bottoms.',doNotBreakWrappedTables:'Changes wrapped table page breaking.'};
 function preprocess(doc,model,part){
  const visit=(parent,inherited=new Set(),inheritedProcess=[])=>{
@@ -834,6 +838,9 @@ function settings(model){const rootEl=model.settings?.documentElement,compat=X.c
   if(active)model.issue('COMPAT_'+n.localName,effect+' This legacy Word compatibility option is not reproduced; small spacing differences are possible.','warning','word/settings.xml');
  }
  model.compatibility=out;
+ // Word lays documents without an explicit version out like Word 2007.
+ model.layoutMode=Number(out.find(o=>o.name==='compatibilityMode')?.value)||12;
+ model.addsParagraphSpacing=out.some(o=>o.name==='doNotUseHTMLParagraphAutoSpacing'&&o.active);
  const languages=[...model.defaults.r,...model.styleProperties(model.normalStyle,'rPr')].map(n=>X.attr(X.child(n,'lang'),'val')).filter(Boolean);
  model.language=languages.at(-1)||null;model.locale=Fidelity.locale(model.language)||'en_US';
  if(!model.language)model.issue('LOCALE_FALLBACK','No source default language was declared; the document locale defaults to en_US and is marked as a fallback.','warning');
@@ -900,7 +907,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
        const node=C(override,'lvl');if(node){const v=level(node);if(v.level!==index)throw new Error('Numbering override and level identities disagree.');levels.set(index,v);}
        if(C(override,'startOverride')){
          if(!levels.has(index)){model.issue('MISSING_NUMBERING_OVERRIDE_LEVEL','A numbering start override has no level definition.','blocker',id);continue;}
-         const start=integer(V(override,'startOverride'),0,'start override');if(start<0)throw new Error('Negative numbering start override.');levels.get(index).start=start;
+         const start=integer(V(override,'startOverride'),0,'start override');if(start<0)throw new Error('Negative numbering start override.');Object.assign(levels.get(index),{start,restarts:true});
        }
      }
      const result={levels,abstractId,styleLink:link,resolution};resolved.set(id,result);return result;
@@ -922,7 +929,12 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    const definition=model.numberDefinition(numId,index);
    if(!definition){model.issue('MISSING_NUMBERING','A list numbering definition is missing.','blocker',numId+':'+index);return {text:'?',def:{}};}
    if(definition.pictureBullet!=null)model.issue('PICTURE_BULLET','Picture list markers require an inline image/list-marker mapping; no text symbol is substituted in strict flow.','blocker',numId+':'+index);
-   const state=model.counterState.get(numId)||[];
+   // Word counts per abstract list. Another instance continues it, unless it restarts a level.
+   const instance=model.numbering.get(numId),list='list:'+(instance?.abstractId??numId),state=model.counterState.get(list)||[];
+   if(!model.counterState.has('used:'+numId)){
+     model.counterState.set('used:'+numId,true);
+     for(const [level,def] of instance?.levels||[])if(def.restarts)state[level]=undefined;
+   }
    state[index]=state[index]===undefined?definition.start:state[index]+1;
    if(!Number.isSafeInteger(state[index]))throw new Error('Numbering counter exceeds the safe integer range.');
    // Default restart trigger is exactly the immediately preceding level. Invalid
@@ -932,7 +944,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      const trigger=level.restart!==null&&level.restart>0&&level.restart<=n?level.restart-1:n-1;
      if(trigger===index)state[n]=undefined;
    }
-   model.counterState.set(numId,state);
+   model.counterState.set(list,state);
    if(!formats.has(definition.format))model.issue('NUMBER_FORMAT','Unsupported numbering format: '+definition.format+'.','blocker',numId+':'+index);
    let text=definition.text;
    if(definition.format==='none')text='';
@@ -1037,6 +1049,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
   }
 
   const COSMETIC = /^(PROPERTY_|UNDERLINE_STYLE|TEXT_ALIGNMENT|SHADING_PATTERN|SEGMENTED_CELL_BORDER|PAGE_VERTICAL_ALIGN|NEGATIVE_MARGINS|MIRROR_INDENTS|LOCALE_UNMAPPED|LINE_UNIT_PARAGRAPH_SPACING|LINE_NUMBERS|FLOW_UNDERLINE_COLOR|FLOW_TAB_LEADERS|FLOW_TAB_ALIGNMENT|FLOW_IMAGE_WIDTH|FLOW_LIST_MARKER_ALIGN|FLOATING_TABLE|EMBEDDED_FONTS|DRAWING_EFFECTS|DOCUMENT_GRID|DISTRIBUTED_ALIGNMENT|DIAGONAL_CELL_BORDER|CONDITIONAL_TABLE_GEOMETRY|CONDITIONAL_ROW_GEOMETRY|ROW_TABLE_EXCEPTION_GEOMETRY|CELL_VERTICAL_ALIGN_VALUE|CELL_TEXT_DIRECTION|CELL_FIT_TEXT|BORDER_STYLE|BORDER_EFFECT|CELL_SPACING|CELL_MARGIN_UNIT|AUTO_SPACING|CHARACTER_INDENT|NUMBER_FORMAT|INVALID_TEXT_SCALE|FLOW_MIXED_DOUBLE_STRIKE|AMBIGUOUS_THEME_TRANSFORM|MISSING_STYLE|LINE_BREAK_CLEAR|WORD_UNDERLINE_PREVIEW|FLOW_CELL_NOWRAP|FLOW_SPLIT_PAGE_COUNTER)/;
+  const CC2=n=>n?Array.from(n.children||[]):[];
   class DocxModel {
     constructor(zip, name, bytes, packageInfo) {
       this.zip = zip; this.name = name; this.bytes = bytes; this.packageInfo = packageInfo;
@@ -1079,9 +1092,13 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     controlSpec(node,part){
       const pr=C(node,'sdtPr'),content=C(node,'sdtContent');
       const source=this.source(node,part);
-      const tag=V(pr,'tag'),alias=V(pr,'alias'),hint=tag||alias||'Field_'+source;
-      const name=Maintain.validName(hint)?hint:'Field_'+Maintain.slug(hint);
-      const spec={name,tag,alias,source,placeholder:ON(C(pr,'showingPlcHdr')),
+      const tag=V(pr,'tag'),alias=V(pr,'alias'),id=V(pr,'id'),persistent=id&&this.identityCounts.get(part)?.get('control:'+id)===1;
+      // Without a tag or alias, Word's own control id keeps the data path stable across edits.
+      const hint=tag||alias||'Field_'+(persistent?String(id).replace('-','n'):source);
+      // Letters that XFA names cannot hold still have to tell two controls apart.
+      const lossy=/[^\x00-\x7f]/.test(hint.normalize('NFKD').replace(/[\u0300-\u036f]/g,''))||hint.split(/[^A-Za-z0-9]+/).filter(Boolean).length>7;
+      const name=Maintain.validName(hint)?hint:'Field_'+Maintain.slug(hint,'Control')+(lossy?'_'+Maintain.hash(hint).slice(0,8):'');
+      const mapping=C(pr,'dataBinding'),spec={name,tag,alias,source,mapped:mapping?A(mapping,'storeItemID','')+A(mapping,'xpath',''):null,language:V(C(pr,'rPr'),'lang'),placeholder:ON(C(pr,'showingPlcHdr')),
         locked:['contentLocked','sdtContentLocked'].includes(V(pr,'lock'))};
       const box=C(pr,'checkbox',X.NS.w14),list=C(pr,'dropDownList')||C(pr,'comboBox'),date=C(pr,'date');
       if(C(pr,'repeatingSection',X.NS.w15)){
@@ -1096,20 +1113,63 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if(box){
         const checked=C(box,'checked',X.NS.w14);
         if(!checked)this.issue('MISSING_CHECK_STATE','The Word checkbox has no explicit state. Review it before export.','blocker',source);
-        return {...spec,kind:'checkButton',checked:!!checked&&!['0','false','off'].includes(A(checked,'val','1',X.NS.w14))};
+        // Word stores the tick as a character: crossed box by default, or a check mark.
+        const mark=parseInt(A(C(box,'checkedState',X.NS.w14),'val','2612',X.NS.w14),16);
+        return {...spec,kind:'checkButton',mark:[0x2612,0x2717,0x2718,0xF053,0xF078,0xF0FD,0x58,0x78].includes(mark)?'cross':'check',
+          checked:!!checked&&!['0','false','off'].includes(A(checked,'val','1',X.NS.w14))};
       }
       if(list){
         const options=CC(list,'listItem').map(i=>({label:A(i,'displayText')||A(i,'value',''),value:A(i,'value')??A(i,'displayText','')}));
         if(!options.length)this.issue('EMPTY_CHOICES','The choice control has no options.','blocker',source);
         return {...spec,kind:'choiceList',options,editable:list.localName==='comboBox'};
       }
-      if(date)return {...spec,kind:'dateTimeEdit',date:A(date,'fullDate','').split('T')[0]};
+      if(date)return {...spec,kind:'dateTimeEdit',date:A(date,'fullDate','').split('T')[0],
+        dateFormat:V(date,'dateFormat'),language:V(date,'lid')||spec.language};
       if(C(pr,'text'))return {...spec,kind:'textEdit',multiLine:['1','true','on'].includes(A(C(pr,'text'),'multiLine'))};
+      if(C(pr,'picture'))this.issue('PICTURE_CONTROL','A picture content control keeps its current picture. Add an image field in Designer if users must replace it.','warning',source);
+      // Word's default control is rich text. One paragraph of uniform text is a text field;
+      // longer or formatted content is authored text and stays editable static text.
+      const typed=CC(pr).some(n=>['group','citation','bibliography','equation','picture','docPartObj','docPartList','repeatingSectionItem','repeatingSection'].includes(n.localName));
+      if(!typed&&content&&!D(content,'sdt').length&&!['drawing','pict','object','tbl','fldChar','fldSimple','hyperlink','br'].some(t=>D(content,t).length)&&
+        D(content,'p').length<=1&&!(node.parentElement?.localName==='tr'&&CC(content,'tc').length!==1)){
+        const looks=new Set(D(content,'r').filter(r=>D(r,'t').some(t=>t.textContent.trim())).map(r=>{const f=C(r,'rPr');return f?new XMLSerializer().serializeToString(f):'';}));
+        if(spec.placeholder||looks.size<=1)return {...spec,kind:'textEdit',multiLine:true};
+        this.issue('RICH_TEXT_CONTROL','A rich text control with mixed formatting stays static text. Use a plain text control for data entry.','warning',source);
+      }else if(!typed&&D(content,'t').some(t=>t.textContent.trim())&&!D(content,'sdt').length)this.issue('RICH_TEXT_CONTROL','A rich text control with several paragraphs or objects stays static content. Use a plain text control for data entry.','warning',source);
       return null;
+    }
+    // Legacy Word form fields keep their definition in w:ffData instead of a content control.
+    legacySpec(data,node,part,instruction=''){
+      const source=this.source(node,part),kind=/^\s*(FORMTEXT|FORMCHECKBOX|FORMDROPDOWN)\b/i.exec(instruction)?.[1]?.toUpperCase();
+      if(!data||!kind)return null;
+      const tag=V(data,'name')||null,stem=tag&&!/^(?:Text|Check|Dropdown)\d+$/i.test(tag)?tag:null;
+      let name=tag&&Maintain.validName(tag)?tag:'Field_'+(tag?Maintain.slug(tag):source);
+      // Copied legacy fields often repeat or lose their bookmark name. Each keeps its own value.
+      const used=this.legacyNames||(this.legacyNames=new Map()),count=(used.get(name)||0)+1;used.set(name,count);
+      if(count>1){this.issue('LEGACY_FIELD_NAME','Several legacy form fields are named '+name+'. Later ones get a numbered data name.','warning',source);name+='_'+count;}
+      const spec={name,tag:stem,alias:V(data,'helpText')||null,source:source+'_'+name,legacy:true,placeholder:false,locked:C(data,'enabled')?!ON(C(data,'enabled')):false,language:null};
+      if(kind==='FORMCHECKBOX'){
+        const box=C(data,'checkBox'),state=C(box,'checked')||C(box,'default');
+        return {...spec,kind:'checkButton',mark:'cross',checked:ON(state)};
+      }
+      if(kind==='FORMDROPDOWN'){
+        const list=C(data,'ddList'),options=CC(list,'listEntry').map(e=>({label:A(e,'val',''),value:A(e,'val','')}));
+        const selected=options[N(V(list,'result',V(list,'default','0')))];
+        if(!options.length)this.issue('EMPTY_CHOICES','The choice control has no options.','blocker',source);
+        return {...spec,kind:'choiceList',options,editable:false,initial:selected?.value||''};
+      }
+      const input=C(data,'textInput'),type=V(input,'type','regular'),limit=N(V(input,'maxLength'));
+      if(['calculated','currentDate','currentTime'].includes(type))this.issue('LEGACY_FIELD_CALCULATION','A calculated legacy field keeps its saved value. Add the calculation in Designer.','warning',source);
+      return {...spec,kind:'textEdit',multiLine:false,maxChars:limit>0?limit:null};
     }
     fieldValue(spec,display){
       if(spec.kind==='checkButton')return spec.checked?'1':'0';
       if(spec.placeholder)return '';
+      if(spec.legacy){
+        if(spec.kind==='choiceList')return spec.initial;
+        // Word fills an empty text field with five en spaces.
+        return /^[\s\u2000-\u200a]*$/.test(display)?'':display;
+      }
       if(spec.kind==='choiceList'){
         const option=spec.options.find(o=>o.label===display)||spec.options.find(o=>o.value===display);
         if(!option&&!spec.editable&&display){
@@ -1145,13 +1205,43 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       }
       return this.ids.get(node);
     }
+    // Producers may name the main parts differently. The package relationships decide.
+    async locateParts() {
+      this.partNames=new Map();
+      const targets=async(path,base)=>{
+        const text=await this.zip.file(path)?.async('string');if(!text||text.length>4e6)return [];
+        return CC(X.xml(text,path).documentElement).filter(r=>A(r,'TargetMode')!=='External').map(r=>({type:(A(r,'Type')||'').split('/').pop(),path:new URL(A(r,'Target','')||'','x:/'+base).pathname.slice(1)}));
+      };
+      const main=(await targets('_rels/.rels','')).find(r=>r.type==='officeDocument')?.path;
+      if(main&&main!=='word/document.xml'&&/^word\/[^/]+\.xml$/.test(main)&&this.zip.file(main)){
+        this.partNames.set('word/document.xml',main);this.partNames.set('word/_rels/document.xml.rels','word/_rels/'+main.slice(5)+'.rels');
+      }
+      const actual=this.partNames.get('word/_rels/document.xml.rels')||'word/_rels/document.xml.rels';
+      for(const r of await targets(actual,'word/')){
+        const usual={styles:'word/styles.xml',numbering:'word/numbering.xml',settings:'word/settings.xml',fontTable:'word/fontTable.xml',theme:'word/theme/theme1.xml'}[r.type];
+        if(usual&&usual!==r.path&&this.zip.file(r.path))this.partNames.set(usual,r.path);
+      }
+    }
+    // Accepting a deleted paragraph mark joins the paragraph with the next one.
+    joinDeletedParagraphs(doc) {
+      for(const p of D(doc,'p')){
+        const mark=C(C(p,'pPr'),'rPr');if(!mark||!C(mark,'del')&&!C(mark,'moveFrom'))continue;
+        const kept=CC(p).filter(n=>!['pPr','del','moveFrom'].includes(n.localName)&&(n.localName!=='r'||CC(n).some(c=>c.localName!=='rPr')));
+        let next=p.nextElementSibling;while(next&&/^(?:bookmark|comment|perm|proofErr|moveFromRange|moveToRange)/.test(next.localName))next=next.nextElementSibling;
+        if(next?.localName!=='p'){if(!kept.length&&p.previousElementSibling?.localName==='p')p.remove();continue;}
+        const before=C(next,'pPr')?C(next,'pPr').nextSibling:next.firstChild;
+        for(const n of kept)next.insertBefore(n,before);
+        p.remove();
+      }
+    }
     async readPart(path, required = false) {
       if (this.parts.has(path)) return this.parts.get(path);
-      const f = this.zip.file(path);
+      const f = this.zip.file(this.partNames?.get(path)||path);
       if (!f) { if (required) throw new Error('Missing DOCX part: ' + path); return null; }
       const str = await f.async('string');
       if (str.length * 2 > X.LIMITS.part * 2) throw new Error('XML part is too large: ' + path);
-      const doc = X.xml(str, path);this.rawParts.set(path,str);Compatibility.preprocess(doc,this,path); this.parts.set(path, doc); this.indexPart(doc,path); return doc;
+      const doc = X.xml(str, path);this.rawParts.set(path,str);
+      if(/<w:(?:del|moveFrom)\b/.test(str))this.joinDeletedParagraphs(doc);Compatibility.preprocess(doc,this,path); this.parts.set(path, doc); this.indexPart(doc,path); return doc;
     }
     async relationships(part) {
       if (this.rels.has(part)) return this.rels.get(part);
@@ -1395,6 +1485,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     numberDefinition(numId, level) { return this.numbering.get(numId)?.levels.get(level); }
     nextNumber(numId, level) { return Numbering.next(this,numId,level); }
     async init() {
+      await this.locateParts();
       this.document = await this.readPart('word/document.xml', true);
       this.body = D(this.document,'body')[0]; if (!this.body) throw new Error('The DOCX has no document body.');
       const theme = await this.readPart('word/theme/theme1.xml');
@@ -1473,7 +1564,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
             nodes.push(c);
             const sect = C(C(c,'pPr'),'sectPr');
             if (sect) { const sec = this.sectionProps(sect,previous); this.sections.push({...sec,nodes}); previous=sec; nodes=[]; }
-          } else if(!['sectPr','del','moveFrom','bookmarkStart','bookmarkEnd','proofErr','commentRangeStart','commentRangeEnd','permStart','permEnd'].includes(c.localName))this.issue('BODY_CONTENT_'+c.localName,'Unsupported document-body content is present: '+c.localName+'. It is not silently treated as converted.','blocker','word/document.xml');
+          } else if(!['sectPr','del','moveFrom','bookmarkStart','bookmarkEnd','proofErr','commentRangeStart','commentRangeEnd','permStart','permEnd','moveFromRangeStart','moveFromRangeEnd','moveToRangeStart','moveToRangeEnd'].includes(c.localName))this.issue('BODY_CONTENT_'+c.localName,'Unsupported document-body content is present: '+c.localName+'. It is not silently treated as converted.','blocker','word/document.xml');
         }
       };
       collect(this.body);
@@ -1517,7 +1608,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       Native.pageGeometry(p,this,false);
       return p;
     }
-    async _paragraph(node, part = 'word/document.xml', tableContext = {}) {
+    async _paragraph(node, part = 'word/document.xml', tableContext = {}, depth = 0) {
       const p = el('p','word-paragraph'), id = this.source(node,part), direct = C(node,'pPr');
       p.dataset.source = id;
       const styleId = V(direct,'pStyle',this.normalStyle), stylePs = this.styleProperties(styleId,'pPr');
@@ -1540,7 +1631,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       styleAssign(p,this.runCSS(paraRuns,id));
       // A hidden paragraph mark with only hidden content makes Word omit the whole
       // paragraph; it must not become a blank line in the XDP.
-      p._markHidden=!!this.runCSS([...paraRuns,...[C(direct,'rPr')].filter(Boolean).map(node=>({node}))],id)._flow?.hidden;
+      const mark=this.runCSS([...paraRuns,...[C(direct,'rPr')].filter(Boolean).map(node=>({node}))],id)._flow;
+      p._markHidden=!!mark?.hidden;
+      // The mark's own font size sets the height of its line, not the style's size.
+      if(mark&&C(direct,'rPr'))p._markFont={family:mark.family,size:mark.size};
       p._props=props; p._runLayers=paraRuns;p._provenance={paragraph:SourceModel.origin(this,[...this.defaults.p,...tableContext.p||[],...def?.p?[def.p]:[],...stylePs,direct].filter(Boolean)),font:SourceModel.origin(this,paraRuns)}; p.dataset.styleId=styleId || '';
       if(props.outlineLevel===undefined){const heading=this.chain(styleId).map(st=>V(st,'name',A(st,'styleId'))).find(n=>/^heading[ _-]?[1-9]$/i.test(n));if(heading)props.outlineLevel=Number(heading.match(/[1-9]$/)[0])-1;}
       const info=this.sourceMap[id];info.provenance=p._provenance;info.outlineLevel=props.outlineLevel;info.numbering=def?{numId:props.numId,level:props.level||0,format:def.format,pattern:def.text,start:def.start,suffix:def.suff}:null;
@@ -1576,12 +1670,15 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         for (const n of CC(parent)) {
           if(X.canonicalNS(n.namespaceURI)!==X.NS.w){this.issue('FOREIGN_INLINE','Non-Word inline vocabulary is not silently treated as Word content.','blocker',id);continue;}
           switch (n.localName) {
-            case 'pPr': case 'bookmarkStart': case 'bookmarkEnd': case 'proofErr': case 'commentRangeStart': case 'commentRangeEnd': case 'commentReference': break;
+            case 'pPr': case 'bookmarkStart': case 'bookmarkEnd': case 'proofErr': case 'commentRangeStart': case 'commentRangeEnd': case 'commentReference':
+            case 'permStart': case 'permEnd': case 'moveFromRangeStart': case 'moveFromRangeEnd': case 'moveToRangeStart': case 'moveToRangeEnd': case 'customXmlInsRangeStart': case 'customXmlInsRangeEnd': case 'customXmlDelRangeStart': case 'customXmlDelRangeEnd': break;
             case 'r': {
-              const rPr=C(n,'rPr'), rId=V(rPr,'rStyle'), span=el('span','word-run'); span.dataset.run=String(++runCount);
-              span.dataset.source=id;
+              const rPr=C(n,'rPr'), rId=V(rPr,'rStyle');
               const layers=[...paraRuns,...this.styleProperties(rId,'rPr').map(node=>({node,isStyle:true})),...[rPr].filter(Boolean).map(node=>({node}))];
-              styleAssign(span,this.runCSS(layers,id));span._provenance=SourceModel.origin(this,layers);
+              const runSpan=()=>{const s=el('span','word-run');s.dataset.run=String(++runCount);s.dataset.source=id;styleAssign(s,this.runCSS(layers,id));s._provenance=SourceModel.origin(this,layers);return s;};
+              // Text belongs to the innermost open legacy form field, otherwise to the paragraph.
+              const place=s=>(fieldStack.findLast(f=>f.wrapper)?.wrapper||dom).append(s);
+              let span=runSpan();
               for (const content of CC(n)) {
                 if(X.canonicalNS(content.namespaceURI)!==X.NS.w){this.issue('FOREIGN_RUN','Non-Word run content cannot be interpreted by local name alone.','blocker',id);continue;}
                 switch (content.localName) {
@@ -1591,9 +1688,22 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                     if(kind === 'begin') {
                       fieldStack.push({instruction:'',separated:false,id:id+'_field_'+(++fieldSerial),marks:[],locked:false});
                       fieldStack.at(-1).locked=['1','true','on'].includes(A(content,'fldLock','false'));
+                      const data=C(content,'ffData');
+                      if(data){if(span.childNodes.length){place(span);span=runSpan();}Object.assign(fieldStack.at(-1),{data,node:content,wrapper:el('span','word-control')});}
                     }
                     else if(kind === 'separate' && fieldStack.length) fieldStack[fieldStack.length-1].separated=true;
-                    else if(kind === 'end') {const done=fieldStack.pop();if(done&&!done.marks.length)markField(done,'',span);if(!done)this.issue('MALFORMED_FIELD','A field end has no matching begin; it is ignored.','warning',id);} 
+                    else if(kind === 'end') {
+                      const done=fieldStack.at(-1);
+                      if(done?.wrapper){
+                        place(span);fieldStack.pop();
+                        const spec=this.legacySpec(done.data,done.node,part,done.instruction);
+                        if(spec){done.wrapper._control=spec;if(spec.kind==='checkButton'){done.wrapper.textContent=spec.checked?'\u2612':'\u2610';}}
+                        place(done.wrapper);span=runSpan();break;
+                      }
+                      fieldStack.pop();
+                      const button=done&&/^\s*MACROBUTTON\s+\S+\s+([\s\S]+?)\s*$/i.exec(done.instruction);
+                      if(button){span.append(SourceModel.text(button[1]));this.issue('MACRO_PROMPT','A "click here" prompt is kept as text. Replace it with a field if users must type there.','warning',id);}
+                      else if(done&&!done.marks.length)markField(done,'',span);if(!done)this.issue('MALFORMED_FIELD','A field end has no matching begin; it is ignored.','warning',id);} 
                     break;
                   }
                   case 'instrText': if(fieldStack.length) fieldStack[fieldStack.length-1].instruction+=content.textContent; break;
@@ -1617,7 +1727,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                         else {const child=el('span','script-run');child.style.fontFamily='"'+piece.family.replace(/["\\]/g,'')+'"';child._flowFont={...span._flowFont,...overrides,family:piece.family};child.textContent=piece.text;span.append(child);}
                         this.fonts.add(piece.family);
                       }
-                      if(f) this.issue('CACHED_FIELDS','Non-page fields retain their cached text; fields are not recalculated.','warning',id);
+                      if(f&&!field.wrapper) this.issue('CACHED_FIELDS','Non-page fields retain their cached text; fields are not recalculated.','warning',id);
                     }
                     if (/[\u0590-\u08ff\u0900-\u109f]/.test(content.textContent))
                       this.issue('COMPLEX_SCRIPT','Right-to-left or complex-script text (Arabic, Hebrew, Indic…) needs shaping and direction handling that is not reproduced.','blocker',id);
@@ -1625,7 +1735,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                       this.issue('EAST_ASIAN_TEXT','East Asian text uses the document\'s East Asian font; line breaking follows Adobe\'s rules.','warning',id);
                     break;
                   }
-                  case 'tab': { const tab=el('span','word-tab'); tab.dataset.role='tab'; tab.textContent=''; styleAssign(tab,{display:'inline-block',width:this.defaultTab+'pt',whiteSpace:'pre',overflow:'hidden',verticalAlign:'baseline',textIndent:'0'}); span.append(tab); break; }
+                  case 'ptab': case 'tab': { const tab=el('span','word-tab');
+                    if(content.localName==='ptab')tab._position={align:A(content,'alignment','left'),leader:A(content,'leader','none')}; tab.dataset.role='tab'; tab.textContent=''; styleAssign(tab,{display:'inline-block',width:this.defaultTab+'pt',whiteSpace:'pre',overflow:'hidden',verticalAlign:'baseline',textIndent:'0'}); span.append(tab); break; }
                   case 'br': case 'cr': {
                     const br=el('br'); const type=A(content,'type');if(![null,'none'].includes(A(content,'clear')))this.issue('LINE_BREAK_CLEAR','A line break clears floating content; this interaction is not supported in native flow.','blocker',id); if(type === 'page' || type === 'column') br.dataset.break=type; span.append(br); break;
                   }
@@ -1642,6 +1753,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                     span.append(symbol); break;
                   }
                   case 'drawing': {
+                    const shapes=[...content.getElementsByTagName('*')].filter(x=>x.localName==='wsp');
+                    if(shapes.length===1&&!D(content,'blip').length){
+                      const shape=await this._shape(content,shapes[0],part,id,depth);if(shape)span.append(shape);break;
+                    }
                     if(D(content,'txbxContent').length&&!D(content,'blip').length){this._collectTextboxes(content,p,id);break;}
                     const image=await this._drawing(content,part,id); if(image) span.append(image); break;
                   }
@@ -1654,16 +1769,19 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
                   case 'pict': case 'object': {
                     // v8.6: no placeholder text is injected into the document. Text boxes keep
                     // their text as flowing paragraphs; other artwork is reported only.
-                    if(D(content,'txbxContent').length)this._collectTextboxes(content,p,id);
+                    const shape=content.localName==='pict'?await this._vmlShape(content,part,id,depth):null;
+                    if(shape)span.append(shape);
+                    else if(D(content,'txbxContent').length)this._collectTextboxes(content,p,id);
                     else this.issue('UNSUPPORTED_ARTWORK','A shape, line or OLE object without text is omitted from the XDP (decorative artwork is not converted).','warning',id);
                     break;
                   }
                   default:
-                    if (!['annotationRef','separator','continuationSeparator','pgNum'].includes(content.localName))
+                    if(content.localName==='commentReference')this.issue('COMMENTS_OMITTED','Word comments are not part of the form and are left out.','warning',id);
+                    else if (!['annotationRef','separator','continuationSeparator','pgNum'].includes(content.localName))
                       this.issue('RUN_CONTENT_'+content.localName,'Unsupported run content: '+content.localName+'.','blocker',id);
                 }
               }
-              dom.append(span); break;
+              place(span); break;
             }
             case 'fldSimple': {
               const field=el('span'), name=A(n,'instr','').trim().split(/\s/)[0].toUpperCase();
@@ -1673,7 +1791,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
             }
             case 'hyperlink': {
               // Web and e-mail links stay clickable (XFA rich-text <a>); nothing is fetched.
-              const rel=(await this.relationships(part)).get(A(n,'id')),href=rel?.external&&/^(https?:|mailto:)/i.test(rel.target||'')?rel.target:null;
+              const rel=(await this.relationships(part)).get(A(n,'id')),href=rel?.external&&/^(https?:|mailto:|tel:|ftp:)/i.test(rel.target||'')?rel.target:null;
+              if(!href&&rel)this.issue('LINK_NOT_CONVERTED','A link to a file or relative address keeps its text but is no longer clickable.','warning',id);
               if(!href){await appendNodes(n,dom);break;}
               const link=el('span','hyperlink');link.dataset.href=href;await appendNodes(n,link);dom.append(link);break;
             }
@@ -1681,6 +1800,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
             case 'sdt': {
               const spec=this.controlSpec(n,part),content=C(n,'sdtContent');
               if(!spec||spec.kind==='repeat'){await appendNodes(content,dom);break;}
+              const typed=C(C(n,'sdtPr'),'rPr');
+              if(typed&&spec.placeholder)spec.typed=this.runCSS([...paraRuns,{node:typed}],id)._flow;
               const wrapper=el('span','word-control');wrapper._control=spec;
               await appendNodes(content,wrapper);dom.append(wrapper);break;
             }
@@ -1696,8 +1817,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       await appendNodes(node,p);
       const block=info.controls.find(c=>c.spec&&c.spec.kind!=='repeat');
       if(block){
-        const parent=node.parentElement;
-        if(parent?.localName==='sdtContent'&&CC(parent).length===1)p._control=block.spec;
+        const parent=node.parentElement,cell=parent?.localName==='tc'&&CC(parent,'p').length===1&&!C(parent,'tbl')?parent.parentElement:parent;
+        if(cell?.localName==='sdtContent'&&CC(cell).length===1)p._control=block.spec;
         else this.issue('CONTROL_BLOCK','A multi-block input needs manual mapping. Draft keeps the original content.','blocker',id);
       }
       if (!p._control&&!p.textContent && !p.querySelector('img,br,.graphic,.word-tab,.word-control,[data-field]')) { styleAssign(p,this.runCSS([...paraRuns,...[C(direct,'rPr')].filter(Boolean).map(node=>({node}))],id)); p.dataset.emptyParagraph='true'; const placeholder=el('br'); placeholder.dataset.emptyParagraph='true'; p.append(placeholder); }
@@ -1709,10 +1830,77 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       for(const box of boxes)(p._textboxNodes||(p._textboxNodes=[])).push(...CC(box).filter(n=>['p','tbl','sdt'].includes(n.localName)));
       if(boxes.length)this.issue('TEXTBOX_FLOWED','Text-box content is kept as editable paragraphs placed after its anchor paragraph; the box outline and absolute position are not reproduced.','warning',source);
     }
+    // Colour of a DrawingML fill or outline: explicit, theme, or none.
+    _shapeColor(node){
+      const fill=node&&CC2(node).find(c=>['solidFill','noFill','gradFill','blipFill','pattFill'].includes(c.localName));
+      if(!fill)return undefined;if(fill.localName!=='solidFill')return fill.localName==='noFill'?null:undefined;
+      const c=fill.firstElementChild,v=c?.getAttribute('val');if(!v)return null;
+      if(c.localName==='srgbClr')return '#'+v;
+      const theme={bg1:'lt1',bg2:'lt2',tx1:'dk1',tx2:'dk2'}[v]||v,hex=c.localName==='schemeClr'?this.theme.colors[theme]:c.getAttribute('lastClr');
+      if(!hex)return null;
+      const mod=name=>{const m=CC2(c).find(k=>k.localName===name);return m?N(m.getAttribute('val'))/100000:null;};
+      let rgb=[0,2,4].map(i=>parseInt(hex.slice(i,i+2),16));const lm=mod('lumMod'),lo=mod('lumOff');
+      if(lm!==null||lo!==null)rgb=rgb.map(x=>Math.round(Math.min(255,Math.max(0,x*(lm??1)+255*(lo??0)))));
+      return '#'+rgb.map(x=>x.toString(16).padStart(2,'0')).join('');
+    }
+    async _shape(drawing,shape,part,source,depth){
+      const holder=D(drawing,'anchor')[0]||D(drawing,'inline')[0],extent=C(holder,'extent'),w=N(A(extent,'cx'))/12700,h=N(A(extent,'cy'))/12700;
+      if(!holder||!(w>0||h>0))return null;
+      const kid=(n,name)=>CC2(n).find(c=>c.localName===name),pr=kid(shape,'spPr'),line=kid(pr,'ln'),style=kid(shape,'style'),body=kid(shape,'bodyPr');
+      const preset=kid(pr,'prstGeom')?.getAttribute('prst')||'rect',flip=kid(pr,'xfrm')?.getAttribute('flipV')==='1';
+      let stroke=this._shapeColor(line),fill=this._shapeColor(pr);
+      if(stroke===undefined&&style){const ref=kid(style,'lnRef');if(N(ref?.getAttribute('idx')))stroke=this._shapeColor({children:[{localName:'solidFill',firstElementChild:ref.firstElementChild,getAttribute:()=>null}]});}
+      if(fill===undefined&&style){const ref=kid(style,'fillRef');if(N(ref?.getAttribute('idx')))fill=this._shapeColor({children:[{localName:'solidFill',firstElementChild:ref.firstElementChild,getAttribute:()=>null}]});}
+      const inset=(k,d)=>body?.hasAttribute(k)?N(body.getAttribute(k))/12700:d;
+      return this._shapeNode({w,h,preset,flip,stroke:stroke||null,strokeWidth:line?.hasAttribute('w')?N(line.getAttribute('w'))/12700:0.75,
+        dash:kid(line,'prstDash')?.getAttribute('val')||'solid',fill:fill||null,name:A(C(holder,'docPr'),'name'),title:A(C(holder,'docPr'),'title')||A(C(holder,'docPr'),'descr'),
+        insets:{left:inset('lIns',7.2),right:inset('rIns',7.2),top:inset('tIns',3.6),bottom:inset('bIns',3.6)},valign:{ctr:'middle',b:'bottom'}[body?.getAttribute('anchor')]||'top'},
+        D(shape,'txbxContent')[0],holder.localName==='anchor'?this._anchorOf(holder,part):null,part,source,depth);
+    }
+    async _vmlShape(pict,part,source,depth){
+      const shape=[...pict.getElementsByTagName('*')].find(n=>n.namespaceURI==='urn:schemas-microsoft-com:vml'&&['shape','rect','roundrect','oval','line'].includes(n.localName));
+      if(!shape)return null;
+      const css=Object.fromEntries((shape.getAttribute('style')||'').split(';').map(t=>t.split(':').map(v=>v.trim())).filter(t=>t.length===2));
+      const len=v=>{const m=/^(-?[\d.]+)(pt|in|cm|mm|px)?$/.exec(v||'');return m?Number(m[1])*({in:72,cm:28.3465,mm:2.83465,px:0.75}[m[2]]||1):0;};
+      const image=[...shape.getElementsByTagName('*')].find(n=>n.localName==='imagedata');
+      let w=len(css.width),h=len(css.height),x=len(css['margin-left']||css.left),y=len(css['margin-top']||css.top),flip=false;
+      if(shape.localName==='line'){
+        const at=k=>(shape.getAttribute(k)||'0,0').split(',').map(v=>len(v.trim())),[a,b]=[at('from'),at('to')];
+        x+=Math.min(a[0],b[0]);y+=Math.min(a[1],b[1]);w=Math.abs(a[0]-b[0]);h=Math.abs(a[1]-b[1]);flip=(b[0]-a[0])*(b[1]-a[1])<0;
+      }
+      if(!(w>0||h>0))return null;
+      const rel=v=>({'left-margin-area':'leftMargin','right-margin-area':'rightMargin','top-margin-area':'topMargin','bottom-margin-area':'bottomMargin',text:null}[v]??v)||null;
+      const anchor=css.position==='absolute'?{h:{rel:rel(css['mso-position-horizontal-relative'])||'column',offset:x,align:['left','center','right'].includes(css['mso-position-horizontal'])?css['mso-position-horizontal']:null},
+        v:{rel:rel(css['mso-position-vertical-relative'])||'paragraph',offset:y,align:['top','center','bottom'].includes(css['mso-position-vertical'])?css['mso-position-vertical']:null},
+        behind:N(css['z-index'])<0,wrap:[...shape.children].find(c=>c.localName==='wrap')?.getAttribute('type')||'none',dist:{l:9,r:9,t:0,b:0},story:/^word\/(header|footer)\d*\.xml$/.test(part)}:null;
+      if(image){
+        const rid=image.getAttributeNS(X.NS.r,'id')||image.getAttribute('r:id'),data=rid&&await this.image(part,rid);if(!data)return null;
+        const box=el('span','graphic'),img=el('img');box.dataset.source=source;box.dataset.role='image';img.alt=shape.getAttribute('alt')||image.getAttributeNS('urn:schemas-microsoft-com:office:office','title')||'';img.src=data;
+        box._pictureInfo={name:null,title:null,alt:img.alt};box._anchor=anchor;styleAssign(box,{display:'inline-block',width:w+'pt',height:h+'pt'});box.append(img);return box;
+      }
+      const off=v=>['f','false','0'].includes(v),color=v=>{const c=X.cssColor((v||'').split(' ')[0],null);return c?'#'+c.split(',').map(k=>Number(k).toString(16).padStart(2,'0')).join(''):null;};
+      return this._shapeNode({w,h,preset:{oval:'ellipse',line:'line',roundrect:'roundRect'}[shape.localName]||'rect',flip,stroke:off(shape.getAttribute('stroked'))?null:color(shape.getAttribute('strokecolor'))||'#000000',
+        strokeWidth:len(shape.getAttribute('strokeweight'))||0.75,dash:'solid',fill:off(shape.getAttribute('filled'))||shape.localName==='line'?null:color(shape.getAttribute('fillcolor'))||(shape.getElementsByTagNameNS(X.NS.w,'txbxContent').length?null:'#ffffff'),name:null,title:shape.getAttribute('alt'),
+        insets:{left:7.2,right:7.2,top:3.6,bottom:3.6},valign:'top'},D(shape,'txbxContent')[0],anchor,part,source,depth);
+    }
+    async _shapeNode(shape,textbox,anchor,part,source,depth){
+      const supported=['rect','roundRect','ellipse','line','straightConnector1','flowChartProcess','textNoShape'].includes(shape.preset);
+      if(!supported)this.issue('SHAPE_GEOMETRY','A drawn shape ('+shape.preset+') is shown as a rectangle.','warning',source);
+      const node=el('span','graphic');node.dataset.source=source;node.dataset.role='shape';node._anchor=anchor;
+      node._shape=shape;node.style.width=shape.w+'pt';node.style.height=shape.h+'pt';
+      shape.blocks=textbox?await this._blocks(CC(textbox),part,{},depth+1):[];
+      return node;
+    }
+    _anchorOf(anchor,part){
+      const pos=tag=>{const n=C(anchor,tag,X.NS.wp);if(!n)return null;const off=C(n,'posOffset',X.NS.wp),al=C(n,'align',X.NS.wp);return {rel:A(n,'relativeFrom'),offset:off?N(off.textContent)/12700:null,align:al?al.textContent.trim():null};};
+      const wrap=CC2(anchor).find(c=>/^wrap/.test(c.localName))?.localName||'wrapNone',d=k=>N(A(anchor,k))/12700;
+      return {h:pos('positionH'),v:pos('positionV'),behind:Fidelity.bool(A(anchor,'behindDoc')),wrap:{wrapNone:'none',wrapSquare:'square',wrapTight:'square',wrapThrough:'square',wrapTopAndBottom:'topAndBottom'}[wrap]||'none',
+        dist:{l:d('distL'),r:d('distR'),t:d('distT'),b:d('distB')},story:/^word\/(header|footer)\d*\.xml$/.test(part)};
+    }
     async _drawing(node, part, source) {
       const inline=D(node,'inline')[0], anchor=D(node,'anchor')[0], holder=inline || anchor;
       const story=/^word\/(header|footer)\d*\.xml$/.test(part);
-      if(anchor) this.issue(story?'FLOATING_HEADER_PICTURE':'FLOATING_DRAWING',story?'A floating header/footer picture is positioned on the page master at its Word position.':'A floating picture is placed in line at its anchor paragraph; text wrapping around it is not reproduced.','warning',source);
+      if(anchor) this.issue(story?'FLOATING_HEADER_PICTURE':'FLOATING_DRAWING',story?'A floating header/footer picture is positioned on the page master at its Word position.':'A floating picture keeps its position relative to its paragraph. Text beside it is narrowed by whole paragraphs.','warning',source);
       const blip=D(node,'blip')[0], rid=A(blip,'embed') || A(blip,'link');
       if (!rid) { this.issue('UNSUPPORTED_DRAWING','A drawing has no supported raster picture.','blocker',source); return null; }
       const data=await this.image(part,rid); if(!data) return null;
@@ -1738,10 +1926,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         box.style.transform=`rotate(${rotation}deg) scale(${flipH?-1:1},${flipV?-1:1})`;
       }
       if (D(node,'effectLst').some(n=>n.children.length)) this.issue('DRAWING_EFFECTS','Drawing effects such as shadows are not implemented.','blocker',source);
-      if(anchor){
-        const pos=tag=>{const n=C(anchor,tag,X.NS.wp);if(!n)return null;const off=C(n,'posOffset',X.NS.wp),al=C(n,'align',X.NS.wp);return {rel:A(n,'relativeFrom'),offset:off?N(off.textContent)/12700:null,align:al?al.textContent.trim():null};};
-        box._anchor={h:pos('positionH'),v:pos('positionV'),behind:Fidelity.bool(A(anchor,'behindDoc')),story};
-      }
+      if(anchor)box._anchor=this._anchorOf(anchor,part);
       box.append(img); return box;
     }
     async _table(node, part='word/document.xml', depth=0) {
@@ -1755,7 +1940,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       styleAssign(table,{borderCollapse:'collapse',borderSpacing:'0',tableLayout:'auto',boxSizing:'border-box',width:'100%'});
       const checkTable=pr=>{
         this.checkProperties(pr,knownTable,new Set(['tblPrChange']),'Table '+id);
-        if(C(pr,'tblpPr'))this.issue('FLOATING_TABLE','Floating table placement is not implemented in flow.','blocker',id);
+        if(C(pr,'tblpPr'))this.issue('FLOATING_TABLE','A floating table keeps its horizontal position but moves with the text. Text does not wrap beside it.','blocker',id);
         if(C(pr,'tblCellSpacing')&&N(A(C(pr,'tblCellSpacing'),'w')))this.issue('CELL_SPACING','Nonzero Word cell spacing is not implemented.','blocker',id);
       };
       for(const pr of tableLayers){
@@ -1776,11 +1961,20 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if(align==='center'){table.style.marginLeft='auto';table.style.marginRight='auto';}
       else if(align==='right')table.style.marginLeft='auto';
       else if(indent&&A(indent,'type','dxa')==='dxa')table.style.marginLeft=tw(A(indent,'w'))+'pt';
+      const floating=C(finalTable,'tblpPr');
+      if(floating){
+        const spec={inside:'left',outside:'right'}[A(floating,'tblpXSpec')]||A(floating,'tblpXSpec');
+        const vertical=A(floating,'tblpYSpec'),anchorV={page:'page',margin:'margin'}[A(floating,'vertAnchor')]||'paragraph',gap=k=>tw(A(floating,k,'0'));
+        table._floating={h:{rel:A(floating,'horzAnchor')==='page'?'page':'margin',align:spec,offset:tw(A(floating,'tblpX','0'))},v:{rel:anchorV,align:vertical,offset:tw(A(floating,'tblpY','0'))},
+          dist:{l:gap('leftFromText'),r:gap('rightFromText'),t:gap('topFromText'),b:gap('bottomFromText')}};
+        table.style.marginLeft=spec==='right'||spec==='center'?'auto':'0pt';table.style.marginRight=spec==='center'?'auto':'0pt';
+        if(!spec&&['text','margin',null].includes(A(floating,'horzAnchor')))table.style.marginLeft=Math.max(0,tw(A(floating,'tblpX')))+'pt';
+      }
       table._tablePlacement={alignment:align,indentType:A(indent,'type'),indentRaw:A(indent,'w'),indentApplied:align==='left'&&!!indent&&A(indent,'type','dxa')==='dxa'};
       this.sourceMap[id].tablePlacement=table._tablePlacement;
       const grid=CC(C(node,'tblGrid'),'gridCol');table._gridWidths=grid.map(g=>tw(A(g,'w')));
       if(grid.length){const group=el('colgroup'),total=table._gridWidths.reduce((a,b)=>a+b,0);for(const width of table._gridWidths){const col=el('col');col.style.width=(width/Math.max(1,total)*100)+'%';group.append(col);}table.append(group);}
-      const rows=this.tableChildren(node,'tr'),body=el('tbody');let merging=new Map();table.append(body);
+      const rows=this.tableChildren(node,'tr').filter(r=>!C(C(r,'trPr'),'del')),body=el('tbody');let merging=new Map();table.append(body);
       const totalCols=Math.max(grid.length,1,...rows.map(r=>this.tableChildren(r,'tc').reduce((s,tc)=>s+N(V(C(tc,'tcPr'),'gridSpan'),1),0)+N(V(C(r,'trPr'),'gridBefore'))+N(V(C(r,'trPr'),'gridAfter'))));
       const base=tag=>chain.map(s=>C(s,tag)).filter(Boolean);
       for(let ri=0;ri<rows.length;ri++){
@@ -1791,7 +1985,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         if(ON(C(trPr,'tblHeader')))tr.dataset.repeatHeader='1';
         if(look.firstRow&&ri===0&&F.conditionalLayers(chain,['firstRow']).length)tr.dataset.labelRow='1';
         if(ON(C(trPr,'cantSplit')))tr.dataset.cantSplit='1';
-        const height=C(trPr,'trHeight');if(height){if(A(height,'hRule','atLeast')!=='auto')tr.style.height=tw(A(height,'val'))+'pt';if(A(height,'hRule')==='exact')this.issue('EXACT_ROW_HEIGHT','An exact Word row height is kept as the row\'s minimum height; taller content is not clipped.','warning',id);}
+        const height=C(trPr,'trHeight');if(height){if(A(height,'hRule','atLeast')!=='auto')tr.style.height=tw(A(height,'val'))+'pt';if(A(height,'hRule')==='exact'){tr.dataset.exactHeight='1';this.issue('EXACT_ROW_HEIGHT','An exact Word row height is kept while its content fits. Taller content makes the row grow instead of being cut off.','warning',id);}}
         const rowException=C(trXML,'tblPrEx');if(rowException){for(const p of CC(rowException))if(!['tblBorders','tblCellMar','shd','tblCellSpacing','tblPrExChange'].includes(p.localName))this.issue('ROW_TABLE_EXCEPTION_GEOMETRY','Row-specific table geometry has no implemented native table mapping: '+p.localName+'.','blocker',tr.dataset.source);if(C(rowException,'tblCellSpacing')&&tw(A(C(rowException,'tblCellSpacing'),'w')))this.issue('CELL_SPACING','Nonzero row cell spacing is not implemented.','blocker',tr.dataset.source);this.sourceMap[tr.dataset.source].tableException=new XMLSerializer().serializeToString(rowException);}
         const before=N(V(trPr,'gridBefore')),after=N(V(trPr,'gridAfter')),nextMerging=new Map();
         if(!Number.isInteger(before)||!Number.isInteger(after)||before<0||after<0||before+after>256)throw new Error('Invalid table grid offsets.');
@@ -1864,11 +2058,11 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       const output=[];
       for(const n of nodes) {
         if(X.canonicalNS(n.namespaceURI)!==X.NS.w){this.issue('FOREIGN_BLOCK','Non-Word block was not interpreted as Word content.','blocker',part);continue;}
-        if(n.localName==='p'){const para=await this._paragraph(n,part,tableContext);output.push(para);if(para._textboxNodes?.length)output.push(...await this._blocks(para._textboxNodes,part,{},depth+1));}
-        else if(n.localName==='tbl')output.push(await this._table(n,part,depth));
+        if(n.localName==='p'){const para=await this._paragraph(n,part,tableContext,depth);output.push(para);if(para._textboxNodes?.length)output.push(...await this._blocks(para._textboxNodes,part,{},depth+1));}
+        else if(n.localName==='tbl'){const rows=this.tableChildren(n,'tr');if(!rows.length||rows.some(r=>!C(C(r,'trPr'),'del')))output.push(await this._table(n,part,depth));}
         else if(n.localName==='sdt')output.push(...await this._blocks(CC(C(n,'sdtContent')),part,tableContext,depth+1));
         else if(['customXml','ins','moveTo'].includes(n.localName))output.push(...await this._blocks(CC(n),part,tableContext,depth+1));
-        else if(!['pPr','tcPr','sectPr','del','moveFrom','bookmarkStart','bookmarkEnd','proofErr','commentRangeStart','commentRangeEnd','permStart','permEnd'].includes(n.localName))this.issue('BLOCK_CONTENT_'+n.localName,'Unsupported block content: '+n.localName+'.','blocker',part);
+        else if(!['pPr','tcPr','sectPr','del','moveFrom','bookmarkStart','bookmarkEnd','proofErr','commentRangeStart','commentRangeEnd','permStart','permEnd','moveFromRangeStart','moveFromRangeEnd','moveToRangeStart','moveToRangeEnd'].includes(n.localName))this.issue('BLOCK_CONTENT_'+n.localName,'Unsupported block content: '+n.localName+'.','blocker',part);
       }
       return output;
     }
@@ -2251,7 +2445,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
  };
  const plain=n=>n.text?.trim()||(n.children||n.cells||n.rows||[]).map(plain).filter(Boolean).join(' ').trim();
  function flatten(nodes){
-   return nodes.flatMap(n=>['text','image','break','input'].includes(n.kind)?[n]:
+   return nodes.flatMap(n=>n.floating?[]:['text','image','break','input'].includes(n.kind)?[n]:
      [...(n.sourceBreak?[n.sourceBreak]:[]),...flatten(children(n))]);
  }
  function children(n){return n.kind==='table'&&n.headerNode?[n.headerNode,...n.rows.slice(n.headerCount)]:n.children||n.rows||n.cells||[];}
@@ -2305,6 +2499,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
        g.children=groupScope(slice,w,model,[...activeControls,control.key],semantic,workbench);output.push(g);i=j;
      }else{
        if(first.kind==='table')for(const row of first.rows)for(const cell of row.cells)if(cell.kind==='cell')cell.children=groupScope(cell.children,cell.w-cell.padding.left-cell.padding.right,model,activeControls,semantic,workbench);
+       if(first.kind==='columns')for(const column of first.children)column.children=groupScope(column.children,column.w,model,activeControls,semantic,workbench);
        if(first.kind==='group')first.children=groupScope(first.children,first.w,model,activeControls,semantic,workbench);
        output.push(first);i++;
      }
@@ -2336,10 +2531,14 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      if(n.kind!=='text'||!n.tokens.some(t=>t.type==='field'))return n;
      const helpers=[];
      n.tokens.filter(t=>t.type==='field').forEach((t,i)=>{
+       if(t.control){
+         const {spec,value,prompt,style}=t.control,helper={kind:'input',floating:true,role:spec.kind,source:spec.source,paragraphId:n.paragraphId,part:n.part,section:n.section,spec,value,prompt,style,cached:value};
+         t.helper=helper;helpers.push(helper);return;
+       }
        const helper={kind:'counter',role:'live-page-counter',source:n.source,partIndex:i,counter:t.field,cached:t.text,label:{PAGE:'Current page',NUMPAGES:'Total pages',SECTIONPAGES:'Section pages'}[t.field.type]};
        Object.defineProperty(helper,'owner',{value:n,enumerable:false});t.helper=helper;helpers.push(helper);
      });
-     return {kind:'dynamic',role:'paragraph-with-counters',label:n.label,source:n.source,partIndex:n.partIndex,w:n.w,keepLines:n.metrics.keepLines,keepNext:n.metrics.keepNext,children:[...helpers,n]};
+     return {kind:'dynamic',role:n.tokens.some(t=>t.control)?'paragraph-with-controls':'paragraph-with-counters',label:n.label,source:n.source,partIndex:n.partIndex,w:n.w,keepLines:n.metrics.keepLines,keepNext:n.metrics.keepNext,children:[...helpers,n]};
    });
  }
  // Only remove wrappers that are transparent to layout and binding. Keep section
@@ -2395,37 +2594,61 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    const known=[...new Set(terms.filter(t=>purposeTerms.has(t)))].slice(0,3);
    return words(known.join(' '),3,fallback);
  }
+ // Name an object after its opening words, so a developer can find it by reading the form.
+ // Values, addresses and numbers never become part of a name.
+ const trailing=new Set('a an the and or of to in on at for with by from as if is are be will may must can has have that this these those which who your you our we it not any following do does'.split(' '));
+ function openingStem(text,limit=5){
+   const lead=String(text||'').replace(/^[\s\t]*(?:[•◦▪–-]|\(?[0-9a-zA-Z]{1,3}[.)]|\d+(?:\.\d+)*[.)]?)\s+/,'').slice(0,160).split(/[:;.!?\n]/,1)[0];
+   const list=lead.replace(/\S+@\S+|https?:\S+|www\.\S+|\S*\d\S*/g,' ').normalize('NFKD').replace(/[\u0300-\u036f'’]/g,'').match(/[A-Za-z]+/g)||[];
+   while(list.length&&/^(?:a|an|the|your|our|this|these)$/i.test(list[0]))list.shift();
+   const cut=list.slice(0,limit);
+   while(cut.length&&trailing.has(cut.at(-1).toLowerCase()))cut.pop();
+   if(!cut.length||cut.length===1&&/^(?:paragraph|text|line|item|page|note|x+|[a-z])$/i.test(cut[0]))return '';
+   return words(cut.join(' '),limit).slice(0,60);
+ }
+ // "Part C: Income (weekly)" names its group Income. The numbering would only make every
+ // name longer and break when a part moves.
+ function headingStem(value,fallback=''){
+   const full=String(value||''),short=full.replace(/\s*\([^)]*\)\s*/g,' ').replace(/^\s*(?:part|section|step|stage|schedule|appendix|annex|chapter)\s+[A-Z0-9]{1,4}\b\s*[:.–—-]*\s*/i,'').trim();
+   return nameStem(short)||nameStem(full,fallback);
+ }
  function counterLabel(n){
    const counters=children(n).filter(c=>c.kind==='counter').map(c=>c.counter.type);
+   if(!counters.length)return '';
    return counters.length>1?'PageNumberAndCount':({PAGE:'PageNumber',NUMPAGES:'PageCount',SECTIONPAGES:'SectionPageCount'})[counters[0]]||'LiveValue';
  }
  function textObjectName(n,parent,ctx){
-   const info=n.sourceInfo||{},text=(n.paragraphs?.[0]?.text||n.text||'').trim();
+   const info=n.sourceInfo||{},gap=(n.tokens||[]).findIndex(t=>t.control);
+   // A sentence with controls is named after the words before its first control.
+   const text=(gap>=0?n.tokens.slice(0,gap).map(t=>t.text||' ').join(''):n.paragraphs?.[0]?.text||n.text||'').trim();
    const name=stem=>'txt'+stem.replace(/^txt(?=[A-Z])/,'').slice(0,85);
-   const section=nameStem(ctx.heading);
-   if(n.role==='heading')return name(nameStem(n.label,'Section').replace(/Heading$/,'')+'Heading');
+   const section=headingStem(ctx.heading);
+   if(n.role==='heading')return name(headingStem(n.label,'Section').replace(/Heading$/,'')+'Heading');
+   const figure=/^\s*(?:figure|table|chart|map|photo)\s*\d+(?:\.\d+)*\s*[:.–—-]\s*(\S.*)$/i.exec(text);
+   if(figure&&openingStem(figure[1]))return name(openingStem(figure[1])+'Caption');
    if(info.bookmarks?.length)return name(nameStem(info.bookmarks[0],'Bookmark'));
    if(n.emptyPlaceholder||n.empty)return name((section||'Body')+'Spacer');
    if(parent?.kind==='cell'&&ctx.columnLabel)return name(ctx.columnLabel+'Text');
-   if(parent?.kind==='dynamic'){
-     return name(counterLabel(parent));
-   }
+   if(parent?.kind==='dynamic'&&counterLabel(parent))return name(counterLabel(parent));
+   const opening=openingStem(text),topic=gap>=0&&!/[A-Z][a-z]+[A-Z]/.test(opening)?'':opening;
    if(parent?.kind==='inputRow'){
-     const controls=children(parent),next=controls[ctx.index+1],prev=controls[ctx.index-1];
-     const before=next?.kind==='input',field=before?next:prev;
-     const label=field?.kind==='input'?fieldStem(field,parent,{...ctx,index:ctx.index+(before?1:-1)}):'';
-     return name((label||purposeStem(text,section||'Field'))+(before||field?.spec?.kind==='checkButton'?'Label':'Hint'));
+     const controls=children(parent),next=controls[ctx.index+1],prev=controls[ctx.index-1],field=next?.kind==='input'?next:prev;
+     const label=topic||(field?.kind==='input'?fieldStem(field,parent,{...ctx,index:ctx.index+(field===next?1:-1)}):'')||section||'Field';
+     return name(label.replace(/Label$/,'')+(next?.kind==='input'?'Label':'Hint'));
    }
+   if(parent?.kind==='pictureLine'&&topic)return name(topic);
    if(/^(?:title|subtitle)$/i.test(info.styleName||info.paragraphStyle||''))return name(/subtitle/i.test(info.styleName||info.paragraphStyle)?'DocumentSubtitle':'DocumentTitle');
-   const topic=purposeStem(text);
    if(n.role==='caption')return name((topic||section||(parent?.purpose==='captioned-table'?'Table':'Figure'))+'Caption');
-   if(n.role==='list-item')return name((topic||section||'List')+'Item'+(ctx.item||1));
+   if(n.role==='list-item')return name(topic||(section||'List')+'Item');
    if(parent?.purpose==='notes')return name((parent.role==='endnotes'?'Endnote':'Footnote')+(topic||'Text'));
-   if(parent?.purpose==='header'||parent?.purpose==='footer')return name((parent.purpose==='header'?'Header':'Footer')+(topic||'Text'));
+   if(parent?.purpose==='header'||parent?.purpose==='footer'){
+     const area=parent.purpose==='header'?'Header':'Footer';
+     return name(!topic?area+'Text':topic.toLowerCase().includes(area.toLowerCase())?topic:area+topic);
+   }
    if(/^\s*(?:please\s+)?(?:enter|provide|complete|select|attach|read|tick|choose|submit|use)\b/i.test(text))return name((section||topic).replace(/Instructions$/,'')+'Instructions');
    if(/^I\s+(?:confirm|declare|certify|agree|understand)\b/i.test(text))return name((section||'Declaration')+'Text');
-   if(topic&&topic!==section)return name(topic);
-   if(section)return name(section+'Text');
+   if(topic)return name(topic===section?section+'Text':topic);
+   if(section&&!(n.paragraphs?.length>1))return name(section+(gap>=0?'Statement':'Text'));
    if(n.paragraphs?.length>1)return name('BodyParagraphs'+n.paragraphId+'To'+n.paragraphs.at(-1).paragraphId);
    return name('BodyBlock');
  }
@@ -2454,17 +2677,20 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    const caption=n.sourceInfo?.tableCaption||n.caption||n.sourceInfo?.tableDescription||context;
    const title=String(caption||'').replace(/^\s*table\b[\s.:#-]*\d*[\s.:-]*/i,'').replace(/^tbl(?=[A-Z])/,'');
    const hints=[...new Set(columns.filter(Boolean))].slice(0,2).join('And');
-   const stem=nameStem(title).replace(/Table$/,'')||hints||'Data';
+   const stem=headingStem(title).replace(/Table$/,'')||hints||'Data';
    const rowStem=stem.replace(/(?:History|Details|List|Records?|Entries)$/,'')||stem;
    return {stem,rowStem,columns,header};
  }
  function tableObjectName(n,ctx){
    const {stem,rowStem,columns,header}=ctx.table;
-   if(n.kind==='table')return 'tbl'+stem;
-   if(n.kind==='row')return 'row'+rowStem+(header&&ctx.index===0?'Header':'Record');
+   if(n.kind==='table')return 'tbl'+stem+(n.nestedRows?'Rows':'');
+   // Rows and label cells of a form table read best by their own short label.
+   const own=c=>c?.kind==='text'&&!c.emptyPlaceholder&&c.text.trim().split(/\s+/).length<=5?openingStem(c.text,4):'';
+   if(n.kind==='row')return header&&ctx.index===0?'row'+rowStem+'Header':'row'+(own(n.cells?.find(c=>c.columnIndex===0))||rowStem+'Record');
    if(n.gridGap)return 'cellSpacer'+(n.columnIndex+1);
-   const column=columns[n.columnIndex]||'Column'+(n.columnIndex+1);
-   return 'cell'+column;
+   if(n.mergePlaceholder)return 'cell'+(openingStem(n.mergedText,4)||columns[n.columnIndex]||'Column'+(n.columnIndex+1))+'Merged';
+   if(n.kind==='cell'&&n.children?.[0]?.nestedRows)return 'cellMergedRows';
+   return 'cell'+(columns[n.columnIndex]||own(n)||'Column'+(n.columnIndex+1));
  }
  // Keep display names independent of data paths, Word source keys and XML ids.
  // Strip an existing type prefix only at a word boundary, e.g. fldFullName.
@@ -2498,7 +2724,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      const stem=nameStem(caption.replace(/^\s*(?:please\s+)?(?:enter|provide|select|choose|I)\s+/i,''));
      if(stem&&/[A-Za-z]/.test(stem))return stem;
    }
-   return ctx.columnLabel||nameStem(ctx.heading)+inputRoles[spec.kind];
+   return ctx.columnLabel||headingStem(ctx.heading)+inputRoles[spec.kind];
  }
  function pictureStem(n,ctx){
    const p=n.picture||{};
@@ -2506,14 +2732,22 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      const stem=nameStem(String(hint||'').replace(/\.(?:png|jpe?g|gif|bmp|svg)$/i,''));
      if(stem&&!/^(?:picture|image|photo|graphic|drawing|figure|img)\d*$/i.test(stem))return stem;
    }
-   return (ctx.columnLabel||nameStem(ctx.heading)||ctx.story||'')+'Illustration';
+   return (ctx.columnLabel||headingStem(ctx.heading)||ctx.story||'')+'Illustration';
+ }
+ function shapeStem(n,ctx){
+   const text=openingStem(plain(n)),named=nameStem(n.shape.title||''),generic=/^(?:text ?box|rectangle|straight|oval|shape|line|rounded|group|connector|picture)/i;
+   if(named&&!generic.test(named))return named;
+   if(n.children.length)return (text||nameStem(ctx.heading)||'Text')+'Box';
+   return nameStem(ctx.heading)+({line:'Line',straightConnector1:'Line',ellipse:'Ellipse'}[n.shape.preset]||'Rectangle');
  }
  function objectName(n,ctx,parent){
-   const section=nameStem(ctx.heading);
+   const section=headingStem(ctx.heading);
    switch(n.kind){
      case 'document':return 'sf'+nameStem(n.label,'Document');
      case 'section':return 'sf'+ctx.bodyName;
      case 'inputRow':{
+       const lead=children(n)[0],question=lead?.kind==='text'?openingStem(lead.text):'';
+       if(question&&children(n).filter(c=>c.kind==='input').length>1)return 'sf'+question+'Row';
        const stems=[];
        children(n).forEach((c,index)=>{
          if(c.kind==='input'&&stems.length<2)stems.push(fieldStem(c,n,{...ctx,index}));
@@ -2523,7 +2757,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      case 'input':return inputPrefixes[n.spec.kind]+n.fieldStem;
      case 'logical':
        switch(n.purpose){
-         case 'heading-section':return 'sf'+nameStem(n.label,'Section');
+         case 'heading-section':return 'sf'+headingStem(n.label,'Section');
          case 'list':return 'sf'+section+(n.numbering?.format&&n.numbering.format!=='bullet'?'NumberedList':'BulletList');
          case 'content-control':
            if(n.control?.spec?.kind==='repeat')return 'sf'+n.fieldStem;
@@ -2534,15 +2768,23 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
          case 'figure':return 'sf'+nameStem(n.label,'Figure')+'WithCaption';
          case 'header':case 'footer':return n.fixedName;
          case 'notes':return 'sf'+n.label;
+         case 'column':return 'sfColumn'+(ctx.index+1);
        }
        return 'sf'+nameStem(n.purpose,'Content')+'Group';
-     case 'box':return 'sf'+(purposeStem(n.label)||section||'Text')+'Panel';
+     case 'box':return 'sf'+(openingStem(n.label)||section||'Text')+'Panel';
      case 'rule':return 'drawNotesSeparator';
      case 'table':case 'row':case 'cell':return tableObjectName(n,ctx);
      case 'image':return 'img'+pictureStem(n,ctx);
      case 'group':return 'sf'+pictureStem(n.children.find(c=>c.kind==='image')||n,{...ctx,figure:n.caption})+'Figure';
      case 'break':return n.type==='column'?'sfColumnBreak':'sfPageBreak';
-     case 'dynamic':return 'sf'+counterLabel(n);
+     case 'dynamic':return 'sf'+(counterLabel(n)||textObjectName(children(n).at(-1),n,ctx).slice(3).replace(/(?:Statement|Text)$/,'')+'Sentence');
+     case 'float':{const item=n.children[0];return (item.kind==='image'?'sf'+pictureStem(item,ctx):item.kind==='table'?'sf'+describeTable(item,ctx.heading).stem+'Table':'sf'+shapeStem(item,ctx))+'Position';}
+     case 'shape':return (n.children.length?'sf':'draw')+shapeStem(n,ctx);
+     case 'columns':return 'sf'+(section||'Text')+'Columns';
+     case 'pictureLine':{
+       const image=n.children.find(c=>c.kind==='image'),control=n.children.find(c=>c.kind==='input');
+       return 'sf'+(image?pictureStem(image,ctx)+'Line':fieldStem(control,n,{...ctx,index:1})+'Row');
+     }
      case 'counter':return 'fld'+({PAGE:'CurrentPage',NUMPAGES:'PageCount',SECTIONPAGES:'SectionPageCount'}[n.counter?.type]||'Counter');
      case 'text':return n.cellParagraph?tableObjectName(n,ctx):textObjectName(n,parent,ctx);
      default:throw new Error('Missing hierarchy naming rule for '+n.kind);
@@ -2578,7 +2820,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      const info=sourceInfo(n,model);n.sourceInfo=info;
      if(n.kind==='section'){
        const first=n.children.find(c=>c.purpose==='heading-section'||c.role==='heading');
-       ctx.bodyName=flow.sections.length===1?'Body':first?nameStem(first.label,'Body')+'Section':'BodySection'+n.index;
+       ctx.bodyName=flow.sections.length===1?'Body':first?headingStem(first.label,'Body')+'Section':'BodySection'+n.index;
      }
      if(n.kind==='table'){
        ctx.table=describeTable(n,ctx.heading);
@@ -2612,13 +2854,18 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      if(!reserved.has(parentKey))reserved.set(parentKey,new Set());
      const siblings=reserved.get(parentKey);
      if(name){
-       if(siblings.has(name))throw new Error('Saved names give two objects in the same group the name '+name+'.');
-       matched.add(key);siblings.add(name);
+       // Regrouping can bring two saved names together. The first keeps its name.
+       if(siblings.has(name))name=null;else{matched.add(key);siblings.add(name);}
      }
      n.name=name||objectName(n,ctx,parent).slice(0,96);
      n.depth=depth;n.parentKey=parentKey;n.groupKeepNext=children(n).length?tailKeep(n):false;nodes.push(n);
      let item=0,heading=n.purpose==='heading-section'?n.label:ctx.heading;
      children(n).forEach((child,index)=>{
+       const below=children(n)[index+1];
+       if(child.kind==='image'&&!child.caption&&below?.kind==='text'){
+         const caption=/^\s*(?:figure|map|photo|chart)\s*\d*(?:\.\d+)*\s*[:.–—-]\s*(\S.*)$/i.exec(below.text)?.[1]||(below.role==='caption'?below.text:null);
+         if(caption&&openingStem(caption))child.caption=openingStem(caption);
+       }
        if(child.kind==='text'&&child.role==='list-item')item++;
        if(child.role==='heading')heading=child.label;
        register(child,n,depth+1,scope,{index,item,heading,table:ctx.table,columnLabel:ctx.columnLabel,
@@ -2714,9 +2961,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
   if(d.getElementsByTagName('*').length>750000)throw new Error('The XDP exceeds the local element limit.');
   return d;
  }
- function signature(n){
-  if(n.nodeType===1)return JSON.stringify([n.namespaceURI,n.localName,[...n.attributes].map(a=>[a.namespaceURI,a.name,a.value]).sort(),[...n.childNodes].map(signature)]);
-  return JSON.stringify([n.nodeType,n.nodeName,n.nodeValue]);
+ // Serialize once at the root. Nested JSON strings would double in size at every level.
+ function signature(root){
+  const shape=n=>n.nodeType===1?[n.namespaceURI,n.localName,[...n.attributes].map(a=>[a.namespaceURI,a.name,a.value]).sort(),[...n.childNodes].map(shape)]:[n.nodeType,n.nodeName,n.nodeValue];
+  return JSON.stringify(shape(root));
  }
  // The comparison intentionally retains whitespace in text, scripts, and metadata.
  function templateSignature(t){const copy=t.cloneNode(true);for(const [target,key] of hints)for(const pi of pis(copy,target,key))pi.remove();return signature(copy);}
@@ -2894,10 +3142,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       // Cached live-counter values are content too, not just object names/references.
       for(const token of (rec.tokens||[]).filter(t=>t.type==='field')){
         const helper=fields.get(token.helper?.path);
-        if(local(local(helper,'value',T)[0],'text',T)[0]?.textContent!==String(token.helper?.cached??''))failures.push(i+1);
+        if(local(helper,'value',T)[0]?.firstElementChild?.textContent!==String(token.helper?.cached??''))failures.push(i+1);
       }
     }
-    const actualTextDraws=draws.filter(d=>local(local(d,'value',T)[0],'exData',T).length||local(local(d,'value',T)[0],'text',T).length).length;
+    const actualTextDraws=-Flow.blankCells(flow)+draws.filter(d=>local(local(d,'value',T)[0],'exData',T).length||local(local(d,'value',T)[0],'text',T).length).length;
     const result={status:failures.length||records.length!==actualTextDraws||expectedChars!==actualChars?'failed':'passed',scope:'flow-token-to-serialized-XDP-content',encodings:['native-text','rich-text'],
       expectedTextObjects:records.length,serializedTextObjects:actualTextDraws,expectedStaticCharacters:expectedChars,serializedStaticCharacters:actualChars,
       expectedNonemptyObjects:nonempty,intentionalEmptyObjects:empty,liveValueReferences:refs,mismatchedObjectOrdinals:[...new Set(failures)],
@@ -3013,7 +3261,9 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         const visibility=[n,...parents.filter(p=>p.namespaceURI===T)].map(p=>effectiveAttribute(p,'presence'));
         if(visibility.some(v=>['hidden','invisible','inactive'].includes(v)))
           add('TEXT_HIDDEN_BY_PRESENCE','visibility','This text or an ancestor excludes it from rendering.',n,ref.presence,requireFlow?'error':'review');
-        if([n,...parents.filter(p=>p.namespaceURI===T&&p.localName==='subform')].some(p=>p.hasAttribute('h')&&measure(p.getAttribute('h'))&&parseFloat(p.getAttribute('h'))===0))
+        // A positioned group without height is the anchor of a floating object: its children
+        // draw from that point and do not depend on the group's extent.
+        if([n,...parents.filter(p=>p.namespaceURI===T&&p.localName==='subform'&&p.getAttribute('layout')!=='position')].some(p=>p.hasAttribute('h')&&measure(p.getAttribute('h'))&&parseFloat(p.getAttribute('h'))===0))
           add('ZERO_TEXT_HEIGHT','visibility','Text or an enclosing subform has an explicit zero height.',n,ref.growth,requireFlow?'error':'review');
         const limit=rich?'maxLength':'maxChars',raw=text.getAttribute(limit);
         if(raw!==null&&raw!==''){
@@ -3058,15 +3308,15 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
  * Never treats XML conformance as renderer verification. MIT. */
 (function(root){'use strict';const X=root.XDP,NS='http://www.xfa.org/schema/xfa-template/3.3/',H='http://www.w3.org/1999/xhtml';
 const spec={
- template:['subform','extras'],subform:['border','bind','extras','keep','margin','para','pageSet','proto','breakBefore','breakAfter','overflow','occur','subform','draw','field'],
+ template:['subform','extras'],subform:['border','bind','extras','keep','margin','para','pageSet','proto','breakBefore','breakAfter','overflow','occur','subform','draw','field','assist'],assist:['toolTip','speak'],toolTip:[],speak:[],
  pageSet:['occur','pageArea','pageSet','extras'],pageArea:['occur','medium','contentArea','subform','draw','extras'],contentArea:['extras'],medium:['extras'],
- proto:['font','para','subform','draw','field'],draw:['extras','margin','font','para','keep','border','value','ui'],field:['bind','extras','ui','value','event','font','para','margin','keep','items','caption'],caption:['font','value'],
+ proto:['font','para','subform','draw','field'],draw:['assist','extras','margin','font','para','keep','border','value','ui'],field:['bind','extras','ui','value','event','font','para','margin','keep','items','caption','border','format','assist'],caption:['font','para','value'],format:['picture'],picture:[],
  bind:[],extras:['text'],keep:[],margin:[],para:['hyphenation'],hyphenation:[],font:['fill'],fill:['color','solid'],color:[],solid:[],
- border:['edge','corner','fill','margin'],edge:['color'],corner:['color'],value:['text','date','exData','image','rectangle','line'],ui:['textEdit','checkButton','choiceList','dateTimeEdit'],textEdit:[],checkButton:[],choiceList:[],dateTimeEdit:[],items:['text'],date:[],
- text:[],exData:[],image:[],rectangle:['edge','fill'],line:['edge'],occur:[],breakBefore:[],breakAfter:[],overflow:[],event:['script'],script:[]
+ border:['edge','corner','fill','margin'],edge:['color'],corner:['color'],value:['text','date','exData','image','rectangle','line','arc'],ui:['textEdit','checkButton','choiceList','dateTimeEdit'],textEdit:['border','margin'],checkButton:['border','margin'],choiceList:['border','margin'],dateTimeEdit:['border','margin'],items:['text'],date:[],
+ text:[],exData:[],image:[],rectangle:['edge','corner','fill'],line:['edge'],arc:['edge','fill'],occur:[],breakBefore:[],breakAfter:[],overflow:[],event:['script'],script:[]
 };
 const attributeSpec={caption:'placement reserve',hyphenation:'hyphenate wordCharacterCount remainCharacterCount pushCharacterCount excludeInitialCap excludeAllCaps',
- template:'',subform:'name id layout locale w h x y minH maxH colSpan columnWidths hAlign anchorType use',pageSet:'relation',pageArea:'name id oddOrEven pagePosition',medium:'short long orientation',contentArea:'name x y w h',proto:'',draw:'name id w h minH maxH x y locale hAlign colSpan use',field:'name id presence access w h minH x y',bind:'match ref',items:'save',checkButton:'shape mark size',choiceList:'open textEntry',dateTimeEdit:'',date:'',extras:'',keep:'intact next previous',margin:'leftInset rightInset topInset bottomInset',para:'id use hAlign vAlign marginLeft marginRight textIndent spaceAbove spaceBelow widows orphans tabDefault tabStops lineHeight',font:'id use typeface size weight posture kerningMode fontHorizontalScale letterSpacing underline underlinePeriod lineThrough baselineShift',fill:'',solid:'',color:'value',border:'hand break',edge:'presence thickness stroke',corner:'presence thickness stroke radius',value:'',ui:'',textEdit:'multiLine allowRichText',text:'name',exData:'contentType maxLength transferEncoding',image:'contentType transferEncoding aspect',rectangle:'',line:'slope',occur:'initial min max',breakBefore:'targetType target startNew',breakAfter:'targetType target startNew',overflow:'target leader trailer',event:'activity ref',script:'contentType runAt'};
+ template:'',subform:'name id layout locale w h x y minH maxH colSpan columnWidths hAlign anchorType use',pageSet:'relation',pageArea:'name id oddOrEven pagePosition',medium:'short long orientation',contentArea:'name x y w h',proto:'',draw:'name id w h minH maxH x y locale hAlign colSpan use',field:'name id presence access w h minH x y colSpan locale',format:'',picture:'',assist:'role',toolTip:'',speak:'',bind:'match ref',items:'save',checkButton:'shape mark size',choiceList:'open textEntry',dateTimeEdit:'',date:'',extras:'',keep:'intact next previous',margin:'leftInset rightInset topInset bottomInset',para:'id use hAlign vAlign marginLeft marginRight textIndent spaceAbove spaceBelow widows orphans tabDefault tabStops lineHeight',font:'id use typeface size weight posture kerningMode fontHorizontalScale letterSpacing underline underlinePeriod lineThrough baselineShift',fill:'',solid:'',color:'value',border:'hand break presence',edge:'presence thickness stroke',corner:'presence thickness stroke radius join',value:'',ui:'',textEdit:'multiLine allowRichText',text:'name maxChars',exData:'contentType maxLength transferEncoding',image:'contentType transferEncoding aspect',rectangle:'',arc:'',line:'slope',occur:'initial min max',breakBefore:'targetType target startNew',breakAfter:'targetType target startNew',overflow:'target leader trailer',event:'activity ref',script:'contentType runAt'};
 const enums={placement:['left','right'],layout:['tb','table','row','position','lr-tb','rl-tb'],hAlign:['left','center','right','justify','justifyAll'],vAlign:['top','middle','bottom'],orientation:['portrait','landscape'],oddOrEven:['any','odd','even'],pagePosition:['any','first','rest','last','only'],kerningMode:['none','pair'],weight:['normal','bold'],posture:['normal','italic'],underlinePeriod:['all','word'],intact:['none','contentArea','pageArea'],next:['none','contentArea','pageArea'],previous:['none','contentArea','pageArea'],relation:['orderedOccurrence','simplexPaginated','duplexPaginated'],underline:['0','1','2'],lineThrough:['0','1','2'],stroke:['solid','dashDot','dashDotDot','dashed','dotted','embossed','etched','lowered','raised']};
 const measure=new Set('reserve w h x y minH maxH short long leftInset rightInset topInset bottomInset marginLeft marginRight textIndent spaceAbove spaceBelow tabDefault lineHeight size letterSpacing baselineShift thickness radius'.split(' '));
 const measurement=/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:pt|in|cm|mm|pc|mp)$/;
@@ -3125,11 +3375,11 @@ function xfa(xml){
  const byName=new Map();for(const n of elements)if(n.hasAttribute('name')){const name=n.getAttribute('name');if(!byName.has(name))byName.set(name,[]);byName.get(name).push(n);}
  for(const n of [...doc.getElementsByTagNameNS(H,'*')]){
   const dataNS='http://www.xfa.org/schema/xfa-data/1.0/',embed=n.getAttributeNS(dataNS,'embed');
-  if(embed!==null){const target=embed.startsWith('#')?ids.get(embed.slice(1)):null;if(n.localName!=='span'||n.getAttributeNS(dataNS,'embedType')!=='uri'||n.getAttributeNS(dataNS,'embedMode')!=='raw'||target?.localName!=='field')add('EMBED_REFERENCE','Emitted page-number spans must reference a floating field by id.',n);}
+  if(embed!==null){const target=embed.startsWith('#')?ids.get(embed.slice(1)):null;if(n.localName!=='span'||n.getAttributeNS(dataNS,'embedType')!=='uri'||!['raw','formatted'].includes(n.getAttributeNS(dataNS,'embedMode'))||target?.localName!=='field')add('EMBED_REFERENCE','An embedded value must reference a floating field by id.',n);}
   if(n.localName==='body'&&(n.parentElement?.namespaceURI!==NS||n.parentElement?.localName!=='exData'||!n.children.length||[...n.children].some(c=>c.namespaceURI!==H||c.localName!=='p')))add('RICH_PARAGRAPH_COUNT','A rich-text body must contain one or more XHTML paragraphs.',n);
   if(n.localName!=='body'&&n.localName==='p'&&n.parentElement?.localName!=='body')add('RICH_NESTING','Paragraphs cannot be nested inside inline text.',n);
   if(n.localName==='br'&&n.hasChildNodes())add('RICH_BREAK_CONTENT','A line break cannot contain text or elements.',n);
-if(n.localName==='a'&&!/^(https?:|mailto:)/i.test(n.getAttribute('href')||''))add('RICH_LINK','Only web and e-mail links are emitted.',n);if(!['body','p','span','br','sup','sub','a'].includes(n.localName))add('RICH_ELEMENT','Unsupported rich-text element '+n.localName,n);for(const a of n.attributes){if(a.namespaceURI==='http://www.w3.org/2000/xmlns/'||a.namespaceURI===X.NS.xml)continue;if(a.namespaceURI==='http://www.xfa.org/schema/xfa-data/1.0/'&&['embed','embedType','embedMode'].includes(a.localName))continue;if(a.namespaceURI||a.localName!=='style'&&!(n.localName==='a'&&a.localName==='href'))add('RICH_ATTRIBUTE','Unsupported rich-text attribute '+a.name,n);}for(const part of (n.getAttribute('style')||'').split(';').filter(Boolean)){const name=part.split(':')[0].trim();if(!cssNames.has(name))add('RICH_CSS','Unsupported rich-text property '+name,n);}}
+if(n.localName==='a'&&!/^(https?:|mailto:|tel:|ftp:)/i.test(n.getAttribute('href')||''))add('RICH_LINK','Only web and e-mail links are emitted.',n);if(!['body','p','span','br','sup','sub','a'].includes(n.localName))add('RICH_ELEMENT','Unsupported rich-text element '+n.localName,n);for(const a of n.attributes){if(a.namespaceURI==='http://www.w3.org/2000/xmlns/'||a.namespaceURI===X.NS.xml)continue;if(a.namespaceURI==='http://www.xfa.org/schema/xfa-data/1.0/'&&['embed','embedType','embedMode'].includes(a.localName))continue;if(a.namespaceURI||a.localName!=='style'&&!(n.localName==='a'&&a.localName==='href'))add('RICH_ATTRIBUTE','Unsupported rich-text attribute '+a.name,n);}for(const part of (n.getAttribute('style')||'').split(';').filter(Boolean)){const name=part.split(':')[0].trim();if(!cssNames.has(name))add('RICH_CSS','Unsupported rich-text property '+name,n);}}
  checks.push({name:'XML parsed',status:'passed'},{name:'Emitted subset grammar, measures, values and references',status:findings.length?'failed':'passed'});
  return {status:findings.some(f=>f.severity==='error')?'failed':'passed',scope:'emitted-XFA-3.3-subset',completeXFASchema:false,checkedElements:elements.length,checks,findings};
 }
@@ -3220,7 +3470,7 @@ root.Validation={xfa,stages,preflight,grouping};
    if(leaves.some((r,i)=>r!==records[i]))failures.push('paragraph-order');
    if(doc){
      const ds=[...doc.getElementsByTagNameNS(T,'draw')].filter(d=>[...d.children].some(v=>v.localName==='value'&&v.namespaceURI===T&&[...v.children].some(t=>t.namespaceURI===T&&['text','exData'].includes(t.localName))));
-     if(ds.length!==records.length)failures.push('serialized-text-count');
+     if(ds.length!==records.length+Flow.blankCells(flow))failures.push('serialized-text-count');
      const counts=new Map();for(const d of ds){const n=X.somPath(d);counts.set(n,(counts.get(n)||0)+1);}
      if(records.some(r=>counts.get(r.path)!==1))failures.push('serialized-paragraph-identity');
      const byPath=new Map(ds.map(d=>[X.somPath(d),d]));
@@ -3263,7 +3513,13 @@ root.Validation={xfa,stages,preflight,grouping};
   const hex=v=>{const c=color(v);return c?'#'+c.split(',').map(x=>Number(x).toString(16).padStart(2,'0')).join(''):null;};
   const margin=(left=0,right=0,top=0,bottom=0)=>`<margin leftInset="${pt(left)}" rightInset="${pt(right)}" topInset="${pt(top)}" bottomInset="${pt(bottom)}"/>`;
   const xmlMeta=(name,data)=>`<extras><text name="${name}">${esc(JSON.stringify(data))}</text></extras>`;
+  // Source tracing is available as a separate structure file. Writing it into every
+  // object doubles the template and buries the layout a developer needs to read.
+  let traceObjects=false;
+  const metaXML=n=>traceObjects?xmlMeta('sourceInfo',Maintain.metadata(n)):'';
   const bind='<bind match="none"/>';
+  // Screen-reader text and roles, as Designer stores them on the Accessibility palette.
+  const assist=(role,text,tag='toolTip')=>role||text?`<assist${role?` role="${role}"`:''}>${text?`<${tag}>${esc(String(text).slice(0,250))}</${tag}>`:''}</assist>`:'';
   const keep=(intact=false,next=false)=>`<keep intact="${intact?'contentArea':'none'}" next="${next?'contentArea':'none'}"/>`;
 
   // Keep XML authoring whitespace out of rich text. Only actual source spaces are emitted.
@@ -3277,7 +3533,8 @@ root.Validation={xfa,stages,preflight,grouping};
       if(n===paragraph)break;
     }
     // Shading/highlight on a run has no guaranteed XFA 3.3 rich-text CSS mapping.
-    for(let n=element;n&&n!==paragraph;n=n.parentElement)if(color(SourceModel.values(n).backgroundColor)){
+    let shade=null;
+    for(let n=element;n&&n!==paragraph;n=n.parentElement)if(shade=color(SourceModel.values(n).backgroundColor)){
       model.issue('FLOW_RUN_SHADING','Text highlighting / character shading has no XFA rich-text equivalent and is dropped (the text itself is kept).','warning',paragraph.dataset.source);break;
     }
     let native=null;for(let n=element;n;n=n.parentElement){if(n._flowFont){native=n._flowFont;break;}if(n===paragraph)break;}
@@ -3285,10 +3542,13 @@ root.Validation={xfa,stages,preflight,grouping};
     if(double&&deco.has('underline'))decoration=decoration.replace('underline','double');
     if(native)decoration=native.decoration;
     if(native?.underlineColor&&color(native.underlineColor)!==color(cs.color))model.issue('FLOW_UNDERLINE_COLOR','XFA rich-text underlines use the text color. A different source underline color needs target-specific handling.','blocker',paragraph.dataset.source);
+    // Light text on a dark band would vanish on the page. It takes the colour of its band.
+    const luminance=c=>{const [r,g,b]=c.split(',').map(Number);return (0.299*r+0.587*g+0.114*b)/255;},ink=color(native?.color||cs.color)||'0,0,0';
+    const readable=shade&&luminance(ink)>0.75&&luminance(shade)<0.6&&!color(SourceModel.values(paragraph).backgroundColor)?shade:ink;
     const vertical=native?.vertical||cs.verticalAlign;
     return {family:cs.fontFamily.split(',')[0].trim().replace(/^['"]|['"]$/g,''),size:native?.size||cssPt(cs.fontSize,11),
       bold:native?.bold??(parseInt(cs.fontWeight,10)>=600),italic:native?.italic??(['italic','oblique'].includes(cs.fontStyle)),
-      color:color(native?.color||cs.color)||'0,0,0',strikeCount:native?.strikeCount??(decoration.includes('line-through')?1:0),decoration:decoration||'none',letterSpacing:native?.letterSpacing??cssPt(element.style.letterSpacing||cs.letterSpacing),
+      color:readable,strikeCount:native?.strikeCount??(decoration.includes('line-through')?1:0),decoration:decoration||'none',letterSpacing:native?.letterSpacing??cssPt(element.style.letterSpacing||cs.letterSpacing),
       vertical:vertical==='baseline'?'0pt':vertical==='super'||vertical==='sub'?vertical:pt(cssPt(vertical)),
       transform:native?.transform||cs.textTransform,kerning:native?.kerning||(cs.fontKerning==='none'?'none':'pair'),horizontalScale:native?.horizontalScale||100,language:native?.language||null,smallCaps:!!native?.smallCaps};
   }
@@ -3317,8 +3577,9 @@ root.Validation={xfa,stages,preflight,grouping};
   function fieldRunXML(t,base) {
     const sup=['super','sub'].includes(t.style.vertical),style={...t.style,vertical:sup?'0pt':t.style.vertical};
     const defaults=inlineStyle({...base,vertical:'0pt'}).split(';'),diff=inlineStyle(style).split(';').filter(x=>!defaults.includes(x)).join(';');
-    // Designer's floating-field pattern: a hidden field referenced by XML id.
-    const span=`<span xfa:embedType="uri" xfa:embed="#${t.helper.fieldId}" xfa:embedMode="raw"/>`;
+    // Designer's floating-field pattern: a hidden field referenced by XML id. Page counters
+    // embed the raw number, controls embed their display value (date format, prompt).
+    const span=`<span xfa:embedType="uri" xfa:embed="#${t.helper.fieldId}" xfa:embedMode="${t.control?'formatted':'raw'}"/>`;
     const content=sup?`<${t.style.vertical==='sub'?'sub':'sup'}>${span}</${t.style.vertical==='sub'?'sub':'sup'}>`:span;
     return diff?`<span style="${esc(diff)}">${content}</span>`:content;
   }
@@ -3349,13 +3610,85 @@ root.Validation={xfa,stages,preflight,grouping};
     return {sides,fill:color(cs.backgroundColor)};
   }
   // XFA edges are always written in the order top, right, bottom, left.
-  function edgesXML(sides,fill) {
+  // `outset` moves the frame relative to the object: negative values draw it outside,
+  // where Word puts paragraph borders and the outer edge of older tables.
+  function edgesXML(sides,fill,outset=null) {
     if(!Object.values(sides).some(Boolean)&&!fill)return '';
     const edge=e=>e?`<edge thickness="${pt(e.width)}"${e.stroke&&e.stroke!=='solid'?` stroke="${e.stroke}"`:''}>${e.color&&e.color!=='0,0,0'?`<color value="${esc(e.color)}"/>`:''}</edge>`:'<edge presence="hidden"/>';
-    return `<border>${['Top','Right','Bottom','Left'].map(k=>edge(sides[k])).join('')}${fill?`<fill><color value="${esc(fill)}"/></fill>`:''}</border>`;
+    return `<border>${['Top','Right','Bottom','Left'].map(k=>edge(sides[k])).join('')}${fill?`<fill><color value="${esc(fill)}"/></fill>`:''}${outset?marginXML(outset.left||0,outset.right||0,outset.top||0,outset.bottom||0):''}</border>`;
   }
   function borderXML(element,model) {const f=sidesOf(element,model);return edgesXML(f.sides,f.fill);}
   const marginXML=(l=0,r=0,t=0,b=0)=>l||r||t||b?margin(l,r,t,b):'';
+  // Advance widths place a control beside its label, exactly where Word puts it.
+  // Paragraph text is never measured or split: Adobe wraps it.
+  const METRIC_TWINS={arial:'"Liberation Sans",Arimo,Helvetica,sans-serif',helvetica:'Arial,"Liberation Sans",sans-serif','times new roman':'"Liberation Serif",Tinos,Times,serif',
+    calibri:'Carlito,sans-serif',cambria:'Caladea,serif','courier new':'"Liberation Mono",Cousine,Courier,monospace','ms gothic':'"Segoe UI Symbol","DejaVu Sans",sans-serif'};
+  let ruler=null;
+  function textWidth(text,s) {
+    if(!text)return 0;
+    ruler=ruler||document.createElement('canvas').getContext('2d');
+    const twin=METRIC_TWINS[s.family.toLowerCase()]||'sans-serif';
+    ruler.font=`${s.italic?'italic ':''}${s.bold?'bold ':''}${s.size*10}px "${s.family.replace(/["\\]/g,'')}",${twin}`;
+    const scale=['super','sub'].includes(s.vertical)?0.66:1;
+    return ruler.measureText(text).width/10*scale*(s.horizontalScale||100)/100+Array.from(text).length*(s.letterSpacing||0);
+  }
+  // Part of a natural line that lies below the baseline, per em.
+  const DESCENTS={arial:0.212,helvetica:0.212,'liberation sans':0.212,'times new roman':0.216,'liberation serif':0.216,calibri:0.25,carlito:0.25,cambria:0.222,caladea:0.222,'courier new':0.3,'segoe ui':0.251,verdana:0.21,tahoma:0.207,georgia:0.219};
+  const descent=s=>(DESCENTS[s.family.toLowerCase()]??0.22)*s.size;
+  // Lay out one line the way Word does: runs, tab stops, inline pictures and controls.
+  // Returns null when the content does not fit on a single line.
+  function lineLayout(tokens,m,width,defaultTab) {
+    if(tokens.some(t=>['line','break'].includes(t.type)))return null;
+    const start=m.left+m.indent,limit=width-m.right,size=t=>t.type==='image'?cssPt(t.element.style.width):
+      t.type==='input'?t.advance:['text','field'].includes(t.type)?textWidth(t.text,t.style):0;
+    const stops=[...m.tabs,...(m.indent<0&&!m.tabs.some(t=>Math.abs(t.pos-m.left)<0.01)?[{pos:m.left,align:'left',leader:'none'}]:[])].sort((a,b)=>a.pos-b.pos);
+    const items=[];let x=start;
+    for(let i=0;i<tokens.length;i++){
+      const token=tokens[i];
+      if(token.type!=='tab'){const w=size(token);items.push({token,x,w});x+=w;continue;}
+      let following=0;for(let j=i+1;j<tokens.length&&tokens[j].type!=='tab';j++)following+=size(tokens[j]);
+      const stop=stops.find(t=>t.pos>x+0.05)||{pos:(Math.floor(x/defaultTab+1e-6)+1)*defaultTab,align:'left',leader:'none'};
+      const share={right:1,end:1,decimal:1,center:0.5}[stop.align]||0,to=Math.max(x,stop.pos-following*share);
+      items.push({token,x,w:to-x,stop});x=to;
+    }
+    // A trailing space may hang into the margin.
+    const last=tokens.at(-1),hang=last?.type==='text'?textWidth(last.text,last.style)-textWidth(last.text.trimEnd(),last.style):0;
+    if(x-hang>limit+0.5)return null;
+    const shift=tokens.some(t=>t.type==='tab')?0:({center:0.5,right:1}[m.align]||0)*Math.max(0,limit-x+hang);
+    for(const item of items)item.x+=shift;
+    return {items,end:x+shift,limit};
+  }
+  // Estimated number of lines, used only for heights the layout engine cannot tell us in
+  // advance: header size, balanced columns and how far a floating object reaches.
+  function wrappedLines(rec,width) {
+    const m=rec.metrics,limit=Math.max(12,width-m.left-m.right-(rec.beside?.left||0)-(rec.beside?.right||0));let lines=1,x=m.indent>0?m.indent:Math.max(m.indent,-m.left);
+    for(const t of rec.tokens){
+      if(t.type==='line'){lines++;x=0;continue;}
+      if(t.type==='tab'){x=(Math.floor(x/36+1e-6)+1)*36;continue;}
+      if(!['text','field'].includes(t.type)||!t.style)continue;
+      const words=(t.control?t.control.value||t.control.prompt||'':t.text).match(/\S+\s*|\s+/g)||[];
+      for(const word of words){
+        const w=textWidth(word.trimEnd(),t.style);
+        if(x>0&&x+w>limit+0.01){lines++;x=0;}
+        x+=w+(word.length>word.trimEnd().length?textWidth(' ',t.style)*(word.length-word.trimEnd().length):0);
+      }
+    }
+    return lines;
+  }
+  // Word date pictures use lower-case day/year letters; XFA pictures use upper case.
+  function datePicture(format) {
+    if(!format||/[Hhms]/.test(format.replace(/'[^']*'/g,'')))return null;
+    return format.replace(/'[^']*'|d{1,4}|M{1,4}|y{1,4}|[A-Za-z]+/g,t=>t[0]==="'"?t:
+      ({d:'D',dd:'DD',ddd:'EEE',dddd:'EEEE',M:'M',MM:'MM',MMM:'MMM',MMMM:'MMMM',yy:'YY',yyyy:'YYYY',y:'YY'})[t]||`'${t}'`);
+  }
+  // Display patterns: the Word prompt while a control is empty, and Word's date format.
+  function displayPicture(spec,prompt) {
+    const parts=[];
+    if(prompt)parts.push(`null{'${prompt.replace(/'/g,"''")}'}`);
+    const date=spec.kind==='dateTimeEdit'?datePicture(spec.dateFormat):null;
+    if(date)parts.push(`date{${date}}`);
+    return parts.join('|');
+  }
   // ---- v8.6 line metrics ---------------------------------------------------
   // Word's single line = (hhea ascender + |descender| + lineGap) / unitsPerEm x size.
   // Values for common Office/Windows fonts; fonts loaded under "Local fonts" override them.
@@ -3375,16 +3708,28 @@ root.Validation={xfa,stages,preflight,grouping};
   }
   const naturalLine=s=>lineFactor(s.family)*s.size;
   const symbolFamily=s=>/^(symbol|wingdings( [23])?|webdings)$/i.test(s?.family||'');
-  // Every line uses the tallest run; the paragraph mark only affects the last
-  // line, modelled as extra space below so the total height matches Word.
+  // One absolute line height serves the whole object, so it follows the dominant text.
+  // A larger run in a wrapped paragraph and the paragraph mark affect a single line
+  // each. Their excess becomes extra space below, so the total height matches Word.
   function lineMetrics(rec) {
     if(rec.paragraphs)return {...lineMetrics(rec.paragraphs[0]),extraBelow:lineMetrics(rec.paragraphs.at(-1)).extraBelow};
     const m=rec.metrics,runs=rec.tokens.filter(t=>t.style&&['text','field','tab'].includes(t.type)&&!symbolFamily(t.style)).map(t=>t.style);
-    const markNat=naturalLine(m.base),textNat=runs.length?Math.max(...runs.map(naturalLine)):markNat;
+    const markNat=naturalLine(m.mark||m.base);
+    let textNat=runs.length?Math.max(...runs.map(naturalLine)):markNat,excess=0;
     const rule=m.lineRule||'auto',value=cssPt(m.line,0),mult=rule==='auto'&&/^[\d.]+$/.test(String(m.line))?parseFloat(m.line):1;
     const f=nat=>rule==='exact'&&value>0?value:rule==='atLeast'&&value>0?Math.max(value,nat):nat*(mult>0?mult:1);
+    if(rule!=='exact'&&runs.length>1&&rec.w){
+      const weight=new Map();let total=0;
+      for(const t of rec.tokens)if(t.type==='text'&&t.style&&!symbolFamily(t.style)){
+        const h=naturalLine(t.style),count=t.text.trim().length;weight.set(h,(weight.get(h)||0)+count);total+=count;
+      }
+      const [main,share]=[...weight].sort((a,b)=>b[1]-a[1])[0]||[textNat,total];
+      if(main<textNat-0.05&&share>total*0.6&&rec.tokens.reduce((sum,t)=>sum+(t.type==='text'&&t.style?textWidth(t.text,t.style):0),0)>rec.w-m.left-m.right){
+        excess=f(textNat)-f(main);textNat=main;
+      }
+    }
     const line=f(textNat),last=f(Math.max(textNat,markNat));
-    return {line,extraBelow:rule==='exact'?0:Math.max(0,last-line),rule,multiple:mult};
+    return {line,extraBelow:rule==='exact'?0:Math.max(0,last-line)+excess,rule,multiple:mult};
   }
   function blankSpacingHeight(rec) {
     const m=rec.metrics,lh=lineMetrics(rec);
@@ -3443,18 +3788,23 @@ root.Validation={xfa,stages,preflight,grouping};
           }
         }
       }
-      if(node.classList.contains('word-tab')){out.push({type:'tab',style:fontStyle(node.parentElement,p,model)});return;}
+      if(node.classList.contains('word-tab')){out.push({type:'tab',style:fontStyle(node.parentElement,p,model),...(node._position?{position:node._position}:{})});return;}
       if(node.classList.contains('graphic')){out.push({type:'image',element:node});return;}
       if(node.tagName==='BR'){out.push({type:node.dataset.break?'break':'line',kind:node.dataset.break,style:fontStyle(node.parentElement,p,model)});return;}
       for(const child of node.childNodes)visit(child);
     };
     function addControl(spec,inner){
-      if(inner.some(t=>!['text','tab','line'].includes(t.type))){
+      if(inner.some(t=>!['text','tab','line'].includes(t.type)&&!(t.type==='field'&&spec.legacy))){
         model.issue('CONTROL_CONTENT','This control contains nested or non-text objects. Draft preserves its children.','blocker',spec.source);
         out.push(...inner);return;
       }
-      const display=inner.map(t=>t.type==='tab'?'\t':t.type==='line'?'\n':t.text).join('');
-      out.push({type:'input',spec,value:model.fieldValue(spec,display),style:inner[0]?.style});
+      const display=inner.map(t=>t.type==='tab'?'\t':t.type==='line'?'\n':t.text).join(''),mark=fontStyle(p,p,model);
+      const style=inner.find(t=>t.style)?.style||mark,value=model.fieldValue(spec,display);
+      const prompt=spec.placeholder&&spec.kind!=='checkButton'?display.trim():'';
+      const shown=display.trim()?display:'\u2002'.repeat(5);
+      out.push({type:'input',spec,value,prompt,advance:spec.kind==='checkButton'?style.size*0.92:Math.max(12,textWidth(shown,style)),
+        // Word greys the prompt, not the answer that replaces it.
+        style:spec.placeholder?{...mark,...(spec.typed?{family:spec.typed.family,size:spec.typed.size,bold:spec.typed.bold,italic:spec.typed.italic,color:color(spec.typed.color)||mark.color}:{})}:style});
     }
     for(const node of p.childNodes)visit(node);
     if(p._control)addControl(p._control,out.splice(0));
@@ -3470,12 +3820,18 @@ root.Validation={xfa,stages,preflight,grouping};
       tabs:(pr.tabs||[]).map(t=>({...t})),contextual:!!pr.contextualSpacing,styleId:p.dataset.styleId||'',base,hyphenate:!!model.autoHyphenation&&!pr.suppressAutoHyphens,autoBefore:!!pr.autoBefore,autoAfter:!!pr.autoAfter,
       padding:{left:cssPt(p.style.paddingLeft||cs.paddingLeft),right:cssPt(p.style.paddingRight||cs.paddingRight),top:cssPt(p.style.paddingTop||cs.paddingTop),bottom:cssPt(p.style.paddingBottom||cs.paddingBottom)}};
     if(!['left','right','center','justify'].includes(result.align))result.align='left';
+    if(p._markFont?.size&&(p._markFont.size!==base.size||p._markFont.family&&p._markFont.family!==base.family))
+      result.mark={family:p._markFont.family||base.family,size:p._markFont.size};
+    // A hanging indent is itself a tab stop in Word.
+    if(result.indent<0&&result.left>0&&!result.tabs.some(t=>Math.abs(t.pos-result.left)<0.01)){
+      result.tabs.push({pos:result.left,align:'left',leader:'none'});result.tabs.sort((a,b)=>a.pos-b.pos);
+    }
     for(const family of new Set([base.family]))if(!['calibri','calibri light','cambria','arial','arial narrow','times new roman','courier new','segoe ui','verdana','tahoma','georgia','trebuchet ms','century gothic','aptos','aptos display','aptos narrow','carlito','caladea','liberation sans','liberation serif','helvetica','myriad pro','minion pro'].includes(String(family||'').toLowerCase()))
       model.issue('LINE_METRICS_ESTIMATED','Line height for "'+family+'" is estimated (1.2 x font size). Load the font under Local fonts for Word-exact line spacing.','warning',p.dataset.source);
     if(result.tabs.some(t=>t.leader&&t.leader!=='none'&&!Fidelity.leaders[t.leader]))model.issue('FLOW_TAB_LEADERS','This source tab leader is not implemented. Supported leaders: dot, hyphen, underscore, middleDot.','blocker',p.dataset.source);
     if(result.tabs.some(t=>Fidelity.leaders[t.leader]))model.issue('FLOW_LEADER_METRICS','Tab leaders use native XFA repeating glyphs, not manually inserted dots. Pattern spacing and baseline require Adobe/Word comparison.','warning',p.dataset.source);
     if(result.tabs.some(t=>!['left','right','center','decimal','start','end','num'].includes(t.align)))model.issue('FLOW_TAB_ALIGNMENT','An unsupported tab alignment occurs in this paragraph.','blocker',p.dataset.source);
-    for(const side of ['Top','Right','Bottom','Left'])if(cs['border'+side+'Style']==='double')model.issue('FLOW_DOUBLE_BORDER','Double borders do not have an exact mapping in this flowed exporter.','blocker',p.dataset.source);
+    for(const side of ['Top','Right','Bottom','Left'])if(cs['border'+side+'Style']==='double')model.issue('FLOW_DOUBLE_BORDER','A double border is drawn as a single line of the same total width.','warning',p.dataset.source);
     return result;
   }
   // Pick an encoding from the semantic paragraph, not browser lines. Plain XFA
@@ -3513,7 +3869,11 @@ root.Validation={xfa,stages,preflight,grouping};
     // pulls the first line out, so a Word hanging indent H at left L becomes
     // marginLeft = L - H, textIndent = -H.
     let left=m.left||0,indent=m.indent||0;
-    if(indent<0){const first=Math.max(0,left+indent);indent=-(left-first);left=first;}
+    if(m.hang){const {first,rest}=m.hang;left=Math.min(first,rest);indent=first-rest;}
+    else if(indent<0||left<0){
+      // Nothing can start left of the region, so both edges are clipped to it.
+      const first=Math.max(0,left+indent),rest=Math.max(0,left);left=Math.min(first,rest);indent=first-rest;
+    }
     if(left)a.marginLeft=pt(left);
     if(m.right)a.marginRight=pt(m.right);
     if(indent)a.textIndent=pt(indent);
@@ -3522,10 +3882,10 @@ root.Validation={xfa,stages,preflight,grouping};
     a.lineHeight=pt(lh.line);
     // Word measures tab stops from the text column; a framed paragraph's text area
     // starts further right, so its stops are shifted to stay on the same page positions.
-    const tabs=m.tabs.map(t=>({...t,pos:t.pos-(m.tabShift||0)})).filter(t=>t.pos>0);
-    if(tabs.length)a.tabStops=tabs.map(tabSpec).join(' ');
+    const tabs=m.tabs.filter(t=>t.pos>0&&t.align!=='bar'),tabbed=rec.tokens.some(t=>t.type==='tab');
+    if(tabs.length&&tabbed)a.tabStops=tabs.map(tabSpec).join(' ');
     rec._tabStops=a.tabStops||'';
-    a.tabDefault=pt(rec.defaultTab);
+    if(tabbed)a.tabDefault=pt(rec.defaultTab);
     if(m.widow){a.orphans=2;a.widows=2;}
     return m.hyphenate?`<para${attrs(a)}><hyphenation hyphenate="1"/></para>`:`<para${attrs(a)}/>`;
   }
@@ -3533,13 +3893,13 @@ root.Validation={xfa,stages,preflight,grouping};
     const m=rec.metrics,plan=textPlan(rec,policy),s=plan.base,lh=lineMetrics(rec),box=rec.box;
     rec.textSerialization={kind:plan.kind,reasons:plan.reasons,fontMode:library?'shared-prototype':'direct',base:{...s},lineHeightPt:X.round(lh.line)};
     // The draw carries outer spacing. Internal paragraph gaps stay in the XHTML.
-    const pad=box?box.insets:{l:m.padding.left,r:m.padding.right,t:m.padding.top,b:m.padding.bottom};
-    const above=box?box.above:m.before,below=(box?box.below:m.after)+lh.extraBelow;
-    const insets={l:pad.l,r:pad.r,t:pad.t+above+(m.spacingBefore||0),b:pad.b+below+(m.spacingAfter||0)};
+    const pad=box?{l:0,r:0,t:0,b:0}:{l:m.padding.left,r:m.padding.right,t:m.padding.top,b:m.padding.bottom};
+    const above=box?box.insets.t:m.before,below=(box?box.insets.b:m.after)+lh.extraBelow;
+    const beside=rec.beside||{left:0,right:0},insets={l:pad.l+beside.left,r:pad.r+beside.right,t:pad.t+above+(m.spacingBefore||0),b:pad.b+below+(m.spacingAfter||0)};
     // An empty paragraph is exactly one blank line of the paragraph-mark font.
-    const minH=plan.kind==='native-text'&&rec.emptyPlaceholder?insets.t+lh.line+insets.b:null;
-    const pm={...m,left:box?box.marginLeft:m.left,right:box?box.marginRight:m.right,tabShift:box?box.tabShift:0};
-    const para=paraXML(rec,pm,lh,0,0);
+    const minH=plan.kind==='native-text'&&rec.emptyPlaceholder?Math.min(rec.rowHeight??Infinity,insets.t+lh.line+insets.b):null;
+    if(rec.rowHeight!==undefined&&insets.t+lh.line+insets.b>rec.rowHeight)Object.assign(insets,{t:0,b:0});
+    const para=paraXML(rec,m,lh,0,0);
     let value,ui;
     if(plan.kind==='native-text'){
       const text=rec.emptyPlaceholder?'':rec.tokens.map(t=>t.type==='text'?t.text:t.type==='tab'?'\t':'\n').join('');
@@ -3563,15 +3923,23 @@ root.Validation={xfa,stages,preflight,grouping};
       }).join('');
       value=`<value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">${content}</body></exData></value>`;
     }
-    const locale=Fidelity.locale(s.language),w=box?box.w:rec.w;
+    const locale=Fidelity.locale(s.language),w=rec.w;
     return `<draw name="${rec.name}" w="${pt(w)}"${rec.cellParagraph?` colSpan="${rec.colSpan}"`:""}${locale&&locale!==docLocale?` locale="${locale}"`:""}${minH!==null?` minH="${pt(minH)}"`:''}>`+
       ui+(library?library.ref('font',baseFont(s),rec.sourceInfo?.styleName,rec):baseFont(s))+
       (library?library.ref('para',para,rec.sourceInfo?.styleName,rec):para)+
-      marginXML(insets.l,insets.r,insets.t,insets.b)+(box?box.border:rec.border||'')+keep(m.keepLines,m.keepNext)+value+
-      xmlMeta('sourceInfo',root.Maintain?Maintain.metadata(rec):{source:rec.source,role:rec.role,layout:'flow',part:rec.part})+'</draw>';
+      marginXML(insets.l,insets.r,insets.t,insets.b)+(rec.border||'')+keep(m.keepLines,m.keepNext)+value+
+      metaXML(rec)+(rec.role==='heading'?assist('H'+Math.min(6,rec.outlineLevel+1)):'')+'</draw>';
+  }
+  // Adobe ignores alignment attributes on containers (XFA 3.3 p. 1229), so insets place
+  // an aligned or indented picture. The line also holds the descent of its paragraph mark.
+  function pictureInsets(rec) {
+    const m=rec.metrics;if(!m)return {l:0,r:0,t:0,b:0};
+    const free=Math.max(0,rec.slot-m.left-m.right-rec.w),start=m.align==='center'?free/2:m.align==='right'?free:Math.min(free,Math.max(0,m.indent));
+    return {l:m.left+start,r:Math.max(0,rec.slot-m.left-start-rec.w),t:m.before,b:m.after+descent(m.base)};
   }
   function pictureXML(rec) {
-    return `<draw name="${rec.name}" w="${pt(rec.w)}" h="${pt(rec.h)}">${xmlMeta('sourceInfo',root.Maintain?Maintain.metadata(rec):{source:rec.source,layout:'flow'})}${margin()}<para hAlign="${rec.hAlign||'left'}"/><value><image contentType="${rec.mime}" transferEncoding="base64" aspect="none">${rec.data.split(',')[1]}</image></value></draw>`;
+    const i=pictureInsets(rec),place=rec.x!==undefined?` x="${pt(rec.x)}" y="${pt(rec.y)}"`:'';
+    return `<draw name="${rec.name}"${place} w="${pt(rec.w+i.l+i.r)}" h="${pt(rec.h+i.t+i.b)}">${metaXML(rec)}${assist('',rec.picture?.alt&&!/^(?:picture|image|graphic) ?\d*$/i.test(rec.picture.alt)?rec.picture.alt:'','speak')}${marginXML(i.l,i.r,i.t,i.b)}${rec.metrics?keep(rec.metrics.keepLines,rec.metrics.keepNext):''}<value><image contentType="${rec.mime}" transferEncoding="base64" aspect="none">${rec.data.split(',')[1]}</image></value></draw>`;
   }
   async function pictureRecord(token,context) {
     const {model,width,record,source,part,section}=context,g=token.element,img=g.querySelector('img');
@@ -3599,7 +3967,8 @@ root.Validation={xfa,stages,preflight,grouping};
     return rec;
   }
 
-  async function build(model,{onProgress=()=>{},profile=null,grouping=true,sharedStyles=false,textEncoding='auto',workbench=true,overrides=null,maxParagraphsPerBlock=X.BLOCK_LIMITS.paragraphs}={}) {
+  async function build(model,{onProgress=()=>{},profile=null,grouping=true,sharedStyles=false,textEncoding='auto',workbench=true,overrides=null,inlineFields='floating',embedSourceInfo=false,maxParagraphsPerBlock=X.BLOCK_LIMITS.paragraphs}={}) {
+    if(!['floating','fillable'].includes(inlineFields))throw new RangeError('inlineFields must be floating or fillable.');
     if(!Number.isInteger(maxParagraphsPerBlock)||maxParagraphsPerBlock<1||maxParagraphsPerBlock>X.BLOCK_LIMITS.paragraphs)
       throw new RangeError('maxParagraphsPerBlock must be an integer from 1 to '+X.BLOCK_LIMITS.paragraphs+'.');
     const blockSize=workbench&&textEncoding!=='native-only'?maxParagraphsPerBlock:1;
@@ -3612,11 +3981,12 @@ root.Validation={xfa,stages,preflight,grouping};
     function collapseSpacing(nodes) {
       let previous=null;
       for(const n of nodes){
-        if(!['text','inputRow','input'].includes(n.kind)||!n.metrics){previous=null;continue;}
+        if(!['text','inputRow','input','image','pictureLine'].includes(n.kind)||!n.metrics){previous=null;continue;}
         if(previous){
           const a=previous.metrics,b=n.metrics;
           if(a.styleId===b.styleId){if(a.contextual)a.after=0;if(b.contextual)b.before=0;}
-          if(previous.paragraphId!==n.paragraphId){a.after=Math.max(a.after,b.before);b.before=0;}
+          // Word keeps the larger of the two gaps, unless the file asks for HTML-free spacing.
+          if(previous.paragraphId!==n.paragraphId){a.after=model.addsParagraphSpacing?a.after+b.before:Math.max(a.after,b.before);b.before=0;}
         }
         previous=n;
       }
@@ -3625,7 +3995,7 @@ root.Validation={xfa,stages,preflight,grouping};
     // consolidated draw apply to the group, using its combined fingerprint.
     const overrideKeys=new Map(Array.isArray(overrides?.entries)?
       overrides.entries.filter(e=>e?.patch&&Object.keys(e.patch).length).map(e=>[e.key,e.expected?.fingerprint]):[]);
-    function compactProse(nodes){
+    function compactProse(nodes,place=/\/w:body\[1\]\/w:p\[\d+\]$/){
       function compatibleKey(n){
         if(n.kind!=='text'||n.role!=='paragraph'||n.frame||n.border||n.empty||n.emptyPlaceholder||
           n.metrics.keepNext||n.metrics.keepLines||n.metrics.pageBreakBefore||
@@ -3635,7 +4005,7 @@ root.Validation={xfa,stages,preflight,grouping};
           (Number.isInteger(info.outlineLevel)&&info.outlineLevel<9)||
           info.styleChain?.some(s=>/^(?:heading|caption|title|subtitle|toc)/i.test(s.name||s.id))||
           /^(?:heading|caption|title|subtitle|toc)/i.test(info.paragraphStyle||'')||
-          !/\/w:body\[1\]\/w:p\[\d+\]$/.test(info.path))return null;
+          !place.test(info.path))return null;
         const key=info.key+'|text::0';
         // Edits from an individually named paragraph must not spread to its neighbours.
         // A previous merged draw uses a fingerprint of all its source paragraphs.
@@ -3717,6 +4087,8 @@ root.Validation={xfa,stages,preflight,grouping};
       const between=p._props?.between||null;
       return {...f,between,left:m.left,right:m.right,padding:{...m.padding},sig:JSON.stringify([f.sides,f.fill,between,m.left,m.right,m.padding])};
     }
+    // Word draws a paragraph frame outside the text, so the text stays aligned with its
+    // neighbours. Each paragraph remains one object; border insets carry the offset.
     function frameGroups(nodes,width) {
       const out=[];
       for(let i=0;i<nodes.length;){
@@ -3724,19 +4096,17 @@ root.Validation={xfa,stages,preflight,grouping};
         if(n.kind!=='text'||!n.frame){out.push(n);i++;continue;}
         const run=[n];let j=i+1;
         while(j<nodes.length&&nodes[j].kind==='text'&&nodes[j].frame?.sig===n.frame.sig)run.push(nodes[j++]);
-        const f=n.frame,padL=f.sides.Left?f.padding.left:0,padR=f.sides.Right?f.padding.right:0;
-        const boxLeft=Math.max(0,f.left-padL),boxRight=Math.max(0,f.right-padR),w=Math.max(1,width-boxLeft-boxRight);
+        const f=n.frame,edge=side=>f.sides[side]?f.sides[side].width:0,gap=side=>f.sides[side]?f.padding[side.toLowerCase()]+edge(side)/2:0;
         run.forEach((r,k)=>{
-          const first=k===0,last=k===run.length-1;
-          r.box={w,tabShift:boxLeft+padL,marginLeft:Math.max(0,r.metrics.left-boxLeft-padL),marginRight:Math.max(0,r.metrics.right-boxRight-padR),
-            insets:{l:padL,r:padR,t:first&&f.sides.Top?f.padding.top:0,b:last&&f.sides.Bottom?f.padding.bottom:(!last&&f.between?f.between.space:0)},
-            above:first?0:r.metrics.before,below:last?0:r.metrics.after,
-            border:edgesXML({Top:first?f.sides.Top:null,Right:f.sides.Right,Bottom:last?f.sides.Bottom:f.between||null,Left:f.sides.Left},f.fill)};
-          r.border='';
+          const first=k===0,last=k===run.length-1,m=r.metrics;
+          const top=first&&f.sides.Top?gap('Top')+edge('Top')/2:0;
+          const bottom=last&&f.sides.Bottom?gap('Bottom')+edge('Bottom')/2:!last&&f.between?f.between.space:0;
+          r.box={insets:{t:m.before+top,b:m.after+bottom}};
+          r.border=edgesXML({Top:first?f.sides.Top:null,Right:f.sides.Right,Bottom:last?f.sides.Bottom:f.between||null,Left:f.sides.Left},f.fill,
+            {left:f.left+Math.min(0,m.indent)-gap('Left'),right:f.right-gap('Right'),top:first?m.before+edge('Top')/2:0,bottom:last?m.after+edge('Bottom')/2:0});
         });
-        const top=run[0].metrics.before,bottom=run.at(-1).metrics.after;
-        if(run.length===1&&!boxLeft&&!boxRight&&!top&&!bottom)out.push(run[0]);
-        else out.push({kind:'box',role:'bordered-paragraphs',source:n.source,w:width,label:n.text,outer:{left:boxLeft,right:boxRight,top,bottom},keepNext:!!run.at(-1).metrics.keepNext,children:run});
+        if(run.length===1)out.push(n);
+        else out.push({kind:'box',role:'bordered-paragraphs',source:n.source,w:width,label:n.text,children:run});
         i=j;
       }
       return out;
@@ -3750,16 +4120,43 @@ root.Validation={xfa,stages,preflight,grouping};
       const field=tokens[index],label=tokens[1-index],check=field.spec.kind==='checkButton';
       if((!check&&index===0)||label.type!=='text'||label.href||!label.text.trim()||
          /[\r\n\t]/.test(label.text)||['super','sub'].includes(label.style.vertical))return null;
-      const length=Array.from(label.text).length;
-      if(length>64)return null;
-      const reserve=Math.ceil(length*label.style.size*0.63+6);
-      if(width-m.left-m.right-reserve<(check?18:48))return null;
-      return Object.freeze({text:label.text,style:label.style,source,reserve,placement:index===1?'left':'right'});
+      const available=width-m.left-m.right,natural=Math.ceil((textWidth(label.text,label.style)+(/\s$/.test(label.text)?0.2:1))*10)/10;
+      if(available-natural<(check?field.advance:48))return null;
+      return Object.freeze({text:label.text,style:label.style,source,reserve:Math.max(1,natural),placement:index===1?'left':'right'});
+    }
+    // A picture and text on one line (a letterhead, for example): the picture keeps its
+    // place and the text stays one object whose tab stops start beside the picture.
+    // A control occupies one Word line. It can still grow with its content.
+    const controlHeight=(style,m)=>{const lh=lineMetrics({metrics:m,tokens:[{type:'text',style}]});return lh.line+lh.extraBelow;};
+    async function pictureLine(tokens,m,width,frame,make,context){
+      const line=lineLayout(tokens,m,width,model.defaultTab);
+      if(!line)return null;
+      const text=tokens.filter(t=>t.type!=='image');
+      for(let i=0;i<tokens.length;i++)if(tokens[i].type==='image'&&tokens.slice(0,i).some(t=>t.type==='text'&&t.text.trim())&&
+        tokens[i+1]&&tokens[i+1].type!=='tab')return null;
+      const height=Math.max(...line.items.filter(i=>i.token.type==='image').map(i=>cssPt(i.token.element.style.height)));
+      const first=line.items.find(i=>i.token.type!=='image'),stops=line.items.filter(i=>i.stop).map(i=>({...i.stop}));
+      const rec=make(text),natural=lineMetrics(rec).line,drop=descent((text.find(t=>t.style)||{style:m.base}).style);
+      Object.assign(rec.metrics,{align:'left',left:0,right:0,indent:first.token.type==='tab'?0:first.x,before:Math.max(0,height+drop-natural),after:0,tabs:stops,widow:false,padding:{left:0,right:0,top:0,bottom:0}});
+      const images=[];
+      for(const item of line.items)if(item.token.type==='image'){
+        const picture=await pictureRecord(item.token,context);
+        picture.x=item.x;picture.y=height-picture.h;images.push(picture);
+      }
+      rec.frame=null;rec.border='';
+      const pad=side=>frame?.sides[side]?frame.padding[side.toLowerCase()]+frame.sides[side].width:0;
+      return {kind:'pictureLine',role:'picture-line',source:context.source,w:width,metrics:m,
+        insets:{t:m.before+pad('Top'),b:m.after+pad('Bottom')},
+        border:frame?edgesXML(frame.sides,frame.fill,{left:frame.left-pad('Left'),right:frame.right-pad('Right'),
+          top:m.before+(frame.sides.Top?.width||0)/2,bottom:m.after+(frame.sides.Bottom?.width||0)/2}):'',
+        children:[...images,rec]};
     }
     async function paragraph(p,width,section,part) {
       const source=p.dataset.source,m=paragraphMetrics(p,model),tokens=collectTokens(p,model,model.sections[section-1].pageFormat),marker=p.querySelector('.list-marker');
       // Word omits a paragraph whose mark and content are all hidden text.
       if(p._markHidden&&!marker&&!tokens.some(t=>t.type!=='line'||!p.dataset.emptyParagraph))return [];
+      const placed=tokens.filter(t=>t.position);
+      if(placed.length)m.tabs=placed.map(t=>({pos:{center:width/2,right:width}[t.position.align]||0.1,align:t.position.align,leader:t.position.leader}));
       const frame=frameInfo(p,m);
       if(marker){
         model.issue('FLOW_STATIC_LIST_NUMBERING','List labels are preserved as static paragraph text. Inserting or reordering items in Designer requires updating labels; no automatic renumbering scripts are generated.','warning',source);
@@ -3770,18 +4167,30 @@ root.Validation={xfa,stages,preflight,grouping};
         m.indent=finite(pr.indent,-18);
         if(suffix==='tab'&&!m.tabs.some(t=>Math.abs(t.pos-m.left)<0.01))m.tabs.push({pos:m.left,align:'left',leader:'none'});
         m.tabs.sort((a,b)=>a.pos-b.pos);
-        if(def?.align&&def.align!=='left')issue('FLOW_LIST_MARKER_ALIGN','Right/center-aligned list labels require visual checking; the exporter uses an inline hanging label.',source);
+        if(['right','end','center'].includes(def?.align)&&suffix==='tab'&&m.left+m.indent>0){
+          // The label ends (or is centred) at the first-line position: a leading tab puts it there.
+          m.tabs.push({pos:m.left+m.indent,align:def.align==='center'?'center':'right',leader:'none'});m.tabs.sort((a,b)=>a.pos-b.pos);
+          tokens.unshift({type:'tab',style:fontStyle(marker,p,model)});m.hang={first:0,rest:m.left};
+        }
       }
       const contract={id:paragraphContracts.length+1,source,part,section,fragments:[],splitReasons:tokens.filter(t=>['break','image','input'].includes(t.type)).map(t=>t.kind||t.type)};paragraphContracts.push(contract);
       const result=[];let chunk=[],partNo=0,emptyFallback=false;
-      const caption=workbench&&!marker&&!frame?fieldCaption(tokens,m,width,source):null;
-      if(caption)contract.fieldCaption=caption;
-      const flush=()=>{
-        if(!chunk.length)return;
+      const beside=t=>t.type==='image'&&t.element._anchor&&!t.element._anchor.story&&t.element._anchor.wrap!=='topAndBottom';
+      const drawn=t=>t.type==='image'&&t.element._shape;
+      for(const t of tokens)if(beside(t)||drawn(t))result.push(await floatingObject(t,width,section,part,source));
+      for(const t of tokens)if(!drawn(t)&&t.type==='image'&&t.element._anchor?.story){
+        const picture=await pictureRecord(t,{model,width:Infinity,record,source,part,section});
+        picture.anchor=t.element._anchor;picture.role='floating-picture';floats.push(picture);
+      }
+      const inline=tokens.filter(t=>!(t.type==='image'&&(t.element._anchor?.story||beside(t)||drawn(t))));
+      const controls=inline.filter(t=>t.type==='input'),alone=inline.length===1;
+      const caption=workbench&&!marker&&!frame?fieldCaption(inline,m,width,source):null;
+      if(caption)contract.fieldCaptions=[caption];
+      const make=chunk=>{
         const metrics={...m,sourceBefore:m.before,sourceAfter:m.after,tabs:m.tabs.map(t=>({...t})),padding:{...m.padding}};
         if(partNo){metrics.before=0;metrics.indent=0;metrics.pageBreakBefore=false;}
         const text=chunk.map(t=>['text','field'].includes(t.type)?t.text:t.type==='tab'?'\t':'\n').join('');
-        if(chunk.some(t=>t.type==='field')){
+        if(chunk.some(t=>t.type==='field'&&!t.control)){
           model.issue('FLOW_LIVE_COUNTERS','Live page counters use application-generated layout-ready scripts and hidden named fields. Source DOCX code is never executed. Target Adobe pagination and script execution must be checked.','warning',source);
           if(part==='word/document.xml'&&!metrics.keepLines&&chunk.some(t=>t.type==='field'&&t.field.type==='PAGE'))issue('FLOW_SPLIT_PAGE_COUNTER','A PAGE field in body text shows the page on which its paragraph starts. If the paragraph splits across pages before the field, the number can be one lower than in Word.',source);
         }
@@ -3796,62 +4205,151 @@ root.Validation={xfa,stages,preflight,grouping};
         const rec=record({kind:'text',source,part,section,w:width,text,role:marker?'list-item':'paragraph',
           style:base,metrics,partIndex:partNo,paragraphId:contract.id,sourceEmptyParagraph:p.dataset.emptyParagraph==='true',emptyPlaceholder:emptyFallback||tokens.length===0||p.dataset.emptyParagraph==='true',tokens:chunk,defaultTab:model.defaultTab,empty:!text.trim(),border:frame?edgesXML(frame.sides,frame.fill):'',frame});
         contract.fragments.push(Object.freeze({partIndex:partNo,text,signature:ParagraphIntegrity.signature(chunk),emptyPlaceholder:rec.emptyPlaceholder}));
-        result.push(rec);chunk=[];partNo++;
+        partNo++;return rec;
       };
+      const seal=()=>{Object.freeze(contract.fragments);Object.freeze(contract.splitReasons);Object.freeze(contract);};
+      const inputNode=(t,w)=>({kind:'input',source:t.spec.source,role:t.spec.kind,paragraphId:contract.id,
+        spec:t.spec,value:t.value,prompt:t.prompt,w,h:controlHeight(t.style,m),style:t.style,part,section});
+      const context={model,width:Math.max(1,width-m.left-m.right),record,source,part,section};
       if(m.pageBreakBefore)result.push({kind:'break',type:'page',source});
-      const hasInlineImage=tokens.some(t=>t.type==='image'&&!t.element._anchor?.story)&&tokens.some(t=>t.type==='field'||t.type==='text'&&t.text.trim());
-      if(hasInlineImage)model.issue('FLOW_MIXED_INLINE_IMAGE','A picture that sits inside a line of text is placed on its own line (XFA text cannot contain pictures); the text before and after it stays in order.','warning',source);
-      for(const t of tokens){
+      const mixedPicture=inline.some(t=>t.type==='image')&&inline.some(t=>t.type==='field'||t.type==='text'&&t.text.trim());
+      if(mixedPicture&&!controls.length&&!marker){
+        const line=await pictureLine(inline,m,width,frame,make,context);
+        if(line){result.push(line);seal();return result;}
+      }
+      if(mixedPicture)model.issue('FLOW_MIXED_INLINE_IMAGE','A picture inside a wrapped line of text is placed on its own line (XFA text cannot contain pictures); the text before and after it stays in order.','warning',source);
+      if(controls.length&&!alone&&!caption&&inline.every(t=>['text','tab','input'].includes(t.type))){
+        const ticks=controls.filter(t=>t.spec.kind==='checkButton');
+        const line=frame?null:lineLayout(inline,m,width,model.defaultTab);
+        if(line){Object.assign(line,{source,width,metrics:m,paragraphId:contract.id,contract,captions:workbench});result.push(controlRow(line,make,inputNode));seal();return result;}
+        if(!frame&&ticks.length===1&&controls.length===1&&inline[0]===ticks[0]){
+          // A tick box at the start of a wrapped statement: the text is one object that
+          // starts after the box, so both the first line and the following lines match Word.
+          const box=ticks[0],start=m.left+m.indent,rec=make(inline.slice(1)),field=inputNode(box,box.advance+1);
+          Object.assign(rec.metrics,{before:0,after:0,left:0,right:0,align:m.align,indent:0,
+            hang:{first:start+box.advance,rest:m.left},tabs:m.tabs.some(t=>Math.abs(t.pos-m.left)<0.01)||m.indent>=0?rec.metrics.tabs:[{pos:m.left,align:'left',leader:'none'},...rec.metrics.tabs]});
+          rec.metrics.right=m.right;field.x=start;field.y=0;
+          result.push({kind:'pictureLine',role:'check-line',source,w:width,metrics:m,insets:{t:m.before,b:m.after},border:'',children:[rec,field]});
+          seal();return result;
+        }
+        if(workbench&&inlineFields==='floating'&&!ticks.length){
+          // A sentence with controls stays one text object. Each control is a named field
+          // merged into the sentence, so wrapping and editing work as in Word.
+          model.issue('FLOW_FLOATING_FIELD','A control inside a wrapped sentence is a floating field: it shows the merged or default value inside the text. Users cannot type into the sentence itself. Turn off "Keep sentences with controls together" for separate, fillable fields.','warning',source);
+          contract.splitReasons.length=0;
+          result.push(make(inline.map(t=>t.type!=='input'?t:{type:'field',control:t,style:t.style,text:'',field:{type:'CONTROL',name:t.spec.name}})));
+          seal();return result;
+        }
+        model.issue('INLINE_CONTROL','A wrapped line contains several controls. The text and the controls are placed one below the other.','warning',source);
+      }else if(controls.length&&!alone&&!caption)model.issue('INLINE_CONTROL','A line mixes controls with pictures or breaks. The parts are placed one below the other.','warning',source);
+      const flush=()=>{if(!chunk.length)return;result.push(make(chunk));chunk=[];};
+      for(const t of inline){
         if(caption&&t.type==='text')continue;
         if(t.type==='break'){flush();result.push({kind:'break',type:t.kind,source});}
-        else if(t.type==='input'){
-          flush();
-          if(!caption&&tokens.length>1)model.issue('INLINE_CONTROL','Inline control widths are estimated. Long labels and complex paragraphs can wrap onto separate lines.','warning',source);
-          result.push({kind:'input',source:t.spec.source,role:t.spec.kind,
-            caption:caption||undefined,paragraphId:contract.id,
-            spec:t.spec,value:t.value,w:width,h:Math.max(18,(t.style||m.base).size*1.6),style:t.style||m.base,part,section});
+        else if(t.type==='input'){flush();result.push({...inputNode(t,width),caption:caption||undefined,captionIndex:caption?0:undefined});}
+        else if(t.type==='image'){
+          flush();const picture=await pictureRecord(t,context);
+          picture.slot=width;picture.metrics={...m,before:partNo||result.some(r=>r.kind==='image')?0:m.before};result.push(picture);
         }
-        else if(t.type==='image'&&t.element._anchor?.story){const picture=await pictureRecord(t,{model,width:Infinity,record,source,part,section});picture.anchor=t.element._anchor;picture.role='floating-picture';floats.push(picture);}
-        else if(t.type==='image'){flush();const picture=await pictureRecord(t,{model,width:Math.max(1,width-m.left-m.right),record,source,part,section});picture.hAlign=['left','center','right'].includes(m.align)?m.align:'left';result.push(picture);}
         else chunk.push(t);
       }
       flush();if(!result.length&&!chunk.length){chunk=[{type:'line'}];emptyFallback=true;flush();}
       // A hard page break creates paragraph parts, not per-line or per-word fragments.
-      Object.freeze(contract.fragments);Object.freeze(contract.splitReasons);Object.freeze(contract);
-      const textParts=result.filter(r=>r.kind==='text');textParts.slice(0,-1).forEach(r=>r.metrics.after=0);
-      // Keep short labels and fields together without using browser layout measurements.
+      seal();
+      const parts=result.filter(r=>r.metrics&&r.kind!=='input');parts.slice(0,-1).forEach(r=>r.metrics.after=0);
       const inputs=result.filter(n=>n.kind==='input');
-      if(workbench&&inputs.length===1&&(caption||tokens.length===1)){
-        const field=inputs[0];
-        // A field can carry its own margins, vertical spacing and keep rules.
+      if(inputs.length===1&&(caption||alone)){
+        // A field carries its own margins, vertical spacing and keep rules.
         // Keep its source tag and binding separate from the user-facing caption.
+        const field=inputs[0],tick=field.spec.kind==='checkButton';
         field.metrics=m;
-        field.h=Math.max(field.h,(caption?.style.size||0)*1.4);
-        if(field.spec.kind==='checkButton')field.w=Math.min(width,Math.max(18,m.left+m.right+18+(caption?.reserve||0)));
-        return result;
-      }
-      if(inputs.length&&!frame&&result.every(n=>n.kind==='input'||n.kind==='text'&&n.tokens.every(t=>t.type==='text'))){
-        const available=width-m.left-m.right;
-        const labels=textParts.map(n=>Math.max(8,Math.ceil(Array.from(n.text).length*n.style.size*0.6+5)));
-        const flexible=inputs.filter(n=>n.spec.kind!=='checkButton').length;
-        const remaining=available-labels.reduce((a,b)=>a+b,0)-18*(inputs.length-flexible);
-        if(remaining>=flexible*36&&available>0){
-          textParts.forEach((n,i)=>{
-            n.w=labels[i];
-            Object.assign(n.metrics,{before:0,after:0,left:0,right:0,indent:0});
-          });
-          for(const input of inputs)input.w=input.spec.kind==='checkButton'?18:Math.floor(remaining*1000/flexible)/1000;
-          return [{kind:'inputRow',role:'form-row',source,w:width,children:result,metrics:m,paragraphId:contract.id}];
-        }
-      }
-      if(tokens.some(t=>t.type==='image'&&!t.element._anchor?.story)){
-        if(workbench&&result.length===1&&result[0].kind==='image'&&!frame&&!m.left&&!m.right&&!m.before&&!m.after&&
-            !m.keepNext&&!m.keepLines&&!m.indent)return result;
-        return [{kind:'group',source,layout:'tb',w:width,metrics:m,children:result,imageParagraph:true}];
+        if(caption)field.h=Math.max(field.h,controlHeight(caption.style,m));
+        if(tick)field.w=Math.min(width,m.left+m.right+controls[0].advance+(caption?.reserve||0));
       }
       return result;
     }
-    async function blocks(elements,width,section,part,depth=0) {
+    // A floating picture, text box or line. A flowed template has no free coordinates, so the
+    // object sits in a group without height at its anchor paragraph and draws from there.
+    async function floatingObject(t,width,section,part,source){
+      const g=t.element,anchor=g._anchor,shape=g._shape,w=cssPt(g.style.width),h=cssPt(g.style.height);let item;
+      if(shape){
+        const inner=Math.max(12,w-shape.insets.left-shape.insets.right);
+        item={kind:'shape',role:'shape',source,shape,w,h,label:shape.title||shape.name||'',children:await blocks(shape.blocks,inner,section,part,1)};
+      }else item=await pictureRecord(t,{model,width:Infinity,record,source,part,section});
+      if(!anchor)return item;
+      item.x=0;item.y=0;
+      return {kind:'float',role:'floating-object',source,w:width,anchor,wrap:anchor.wrap,children:[item]};
+    }
+    // Resolve anchors once the position of every paragraph can be estimated, and narrow the
+    // paragraphs beside a wrapped object. XFA cannot wrap single lines around it.
+    function placeFloats(nodes,width,geometry,bodyTop,firstPage){
+      let y=0,previous=0;
+      const list=nodes.flatMap(n=>n.kind==='box'?n.children:[n]);
+      list.forEach((n,index)=>{
+        if(n.kind!=='float'){const h=storyHeight([n],width);if(n.kind==='break')firstPage=false;y+=h;return;}
+        const item=n.children[0],a=n.anchor,g=geometry,left=g.left;
+        const h=a.h||{},v=a.v||{},base={page:[-left,g.width],margin:[0,width],column:[0,width],leftMargin:[-left,left],rightMargin:[g.width-left-g.right,g.right],insideMargin:[-left,left],outsideMargin:[g.width-left-g.right,g.right]}[h.rel]||[0,width];
+        const place=(start,span,size,align,offset)=>align?start+({center:0.5,right:1,bottom:1,outside:1}[align]||0)*(span-size):start+(offset||0);
+        item.x=place(base[0],base[1],item.w,h.align,h.offset);
+        const paged={page:[0,g.height],margin:[g.top,g.height-g.top-g.bottom],topMargin:[0,g.top],bottomMargin:[g.height-g.bottom,g.bottom]}[v.rel];
+        if(paged&&firstPage)item.y=place(paged[0],paged[1],item.h,v.align,v.offset)-bodyTop-y;
+        else{
+          item.y=paged?0:place(0,0,item.h,v.align,v.offset);
+          if(paged)model.issue('FLOATING_PAGE_POSITION','An object placed relative to the page is anchored after the first page of its section. It is drawn at its paragraph instead.','warning',n.source);
+        }
+        if(n.wrap!=='square')return;
+        // Narrow following paragraphs until they pass the lower edge of the object.
+        const rightSide=item.x+item.w/2>width/2;let reach=item.y+item.h+a.dist.b;
+        for(let i=index+1;i<list.length&&reach>1;i++){
+          const p=list[i];if(p.kind==='float')continue;
+          if(p.kind!=='text')break;
+          const side=rightSide?'right':'left',space=Math.min(width-36,rightSide?width-item.x+a.dist.l:item.x+item.w+a.dist.r);
+          p.beside={...(p.beside||{left:0,right:0}),[side]:Math.max(p.beside?.[side]||0,space)};
+          reach-=storyHeight([p],width);
+        }
+      });
+    }
+    // One Word line with labels and controls: each part spans to the start of the next one.
+    function controlRow(line,make,inputNode){
+      const groups=[];
+      for(const item of line.items){
+        const last=groups.at(-1),input=item.token.type==='input';
+        if(!input&&last&&!last.input)last.items.push(item);else groups.push({input,items:[item]});
+      }
+      groups.forEach((g,k)=>{
+        g.x=g.items[0].x;
+        const before=groups[k-1],tab=g.items[0];
+        // A field may use the free space up to the tab stop that follows it.
+        if(before?.input&&tab.stop&&(!tab.stop.leader||tab.stop.leader==='none')&&tab.w>1)g.x=tab.x+tab.w-0.5;
+        // Leave a hair of slack so a label never wraps in a renderer that rounds up.
+        if(before&&!before.input&&!/\s$/.test(before.items.at(-1).token.text||' '))g.x+=1;
+      });
+      // The text after a tick box is its caption, so the pair stays one object.
+      const captions=[];
+      for(let k=groups.length-1;k>0;k--){
+        const box=groups[k-1],label=groups[k],token=label.items[0].token;
+        if(!line.captions||!box.input||box.items[0].token.spec.kind!=='checkButton'||label.items.length!==1||token.type!=='text'||token.href||!token.text.trim()||/[\r\n]/.test(token.text)||['super','sub'].includes(token.style.vertical))continue;
+        box.caption={text:token.text,style:token.style,source:line.source,reserve:Math.ceil((textWidth(token.text,token.style)+0.5)*10)/10,placement:'right'};
+        groups.splice(k,1);
+      }
+      for(const g of groups)if(g.caption){g.captionIndex=captions.length;captions.push(Object.freeze(g.caption));}
+      if(captions.length)line.contract.fieldCaptions=captions;
+      const nodes=groups.map((g,k)=>{
+        const end=groups[k+1]?groups[k+1].x:null,token=g.items[0].token;
+        if(g.input){
+          const tick=token.spec.kind==='checkButton';
+          if(g.caption)return {...inputNode(token,token.advance+g.caption.reserve),caption:g.caption,captionIndex:g.captionIndex};
+          return inputNode(token,Math.max(token.advance,end!==null?end-g.x:tick||line.items.at(-1).x+token.advance<line.end-0.01?token.advance:line.limit-g.x));
+        }
+        const rec=make(g.items.map(i=>i.token));rec.w=Math.max(4,(end??line.limit)-g.x);
+        Object.assign(rec.metrics,{before:0,after:0,left:0,right:0,indent:0,align:'left',
+          tabs:g.items.filter(i=>i.stop).map(i=>({pos:Math.max(0.1,i.x+i.w-g.x),align:'left',leader:i.stop.leader||'none'}))});
+        return rec;
+      });
+      const m=nodes.length&&line.metrics;
+      return {kind:'inputRow',role:'form-row',source:line.source,w:line.width,children:nodes,metrics:m,rowLeft:groups[0].x,paragraphId:line.paragraphId};
+    }
+    async function blocks(elements,width,section,part,depth=0,merge=true) {
       if(depth>16)throw new Error('Flow nesting exceeds the safety limit.');const result=[];
       for(const el of elements){
         if(el.tagName==='P')result.push(...await paragraph(el,width,section,part));
@@ -3860,7 +4358,7 @@ root.Validation={xfa,stages,preflight,grouping};
           const left=el.style.marginLeft==='auto'?0:cssPt(el.style.marginLeft),align=el.style.marginLeft==='auto'?(el.style.marginRight==='auto'?'center':'right'):'left';
           const constraints=rows.map(row=>Array.from(row.cells).map(cell=>({column:cell._gridColumn??0,span:cell.colSpan,preferred:cell._preferredWidth||null,source:cell.dataset.source})));
           const resolution=Native.fixedWidths({grid:el._gridWidths||[],rows:constraints,preferred:el._preferredWidth,available:width});
-          const widths=resolution.widths,tableWidth=resolution.width;
+          const widths=resolution.widths.slice();let tableWidth=resolution.width;
           // Word saves the AutoFit result in tblGrid, so the grid is the rendered layout.
           if(cs.tableLayout==='auto')model.issue('FLOW_AUTOFIT_TABLE','AutoFit tables use the column widths Word saved in the document grid; they are fixed in the XDP.','warning',source);
           if(resolution.changed)model.issue('FLOW_TABLE_WIDTH_RECONCILED','Preferred table/cell widths have been reconciled with the source grid. The original grid and all preferred-width constraints are retained in the structure manifest; compare the resulting column breaks in Adobe.','warning',source);
@@ -3880,14 +4378,19 @@ root.Validation={xfa,stages,preflight,grouping};
               if(e.merge){
                 const o=e.merge;
                 const firstText=o.node.children.find(c=>c.kind==='text'),emptyLine=firstText?naturalLine(firstText.metrics.base):12;
-                cells.push({kind:'cell',source:o.node.source,mergePlaceholder:true,columnIndex:o.col,colSpan:o.span,rowSpan:1,w:o.node.w,padding:{...o.node.padding,top:o.node.padding.top+emptyLine},
+                cells.push({kind:'cell',source:o.node.source,mergePlaceholder:true,mergedText:firstText?.text||'',columnIndex:o.col,colSpan:o.span,rowSpan:1,w:o.node.w,padding:{left:0,right:0,top:0,bottom:0},minH:o.node.padding.top+emptyLine+o.node.padding.bottom,
                   border:edgesXML({Left:o.sides.Left,Right:o.sides.Right,Bottom:e.last?o.sides.Bottom:null},o.fill),gridGap:false,mergeContinuations:[],children:[]});
                 continue;
               }
               const cell=e.cell,style=SourceModel.values(cell),span=cell.colSpan,col=cell._gridColumn??0,w=widths.slice(col,col+span).reduce((n,v)=>n+v,0),padding={left:cssPt(cell.style.paddingLeft||style.paddingLeft),right:cssPt(cell.style.paddingRight||style.paddingRight),top:cssPt(cell.style.paddingTop||style.paddingTop),bottom:cssPt(cell.style.paddingBottom||style.paddingBottom)};
               const columnIndex=col,sf=sidesOf(cell,model);
+              // A Word row includes its rule. XFA centres the rule on the cell edge, so half of
+              // each horizontal rule becomes cell padding.
+              padding.top+=(sf.sides.Top?.width||0)/2;padding.bottom+=(sf.sides.Bottom?.width||0)/2;
               if(w-padding.left-padding.right<=0)issue('FLOW_CELL_CONTENT_WIDTH','Cell padding consumes its available column width.',''+cell.dataset.source);
               const cellNode={kind:'cell',source:cell.dataset.source,columnIndex,colSpan:span,rowSpan:cell.rowSpan,w,padding,border:edgesXML(sf.sides,sf.fill),gridGap:cell.dataset.gridGap==='1',mergeContinuations:cell._mergeContinuations||[],children:cell.dataset.gridGap==='1'?[]:await blocks(Array.from(cell.children),Math.max(1,w-padding.left-padding.right),section,part,depth+1)};
+              // Paragraphs of one cell form one object, which can then align vertically.
+              if(blockSize>1&&cellNode.children.length>1)cellNode.children=compactProse(cellNode.children,/\/w:tc\[\d+\]\/w:p\[\d+\]$/);
               if(cell.rowSpan>1){
                 cellNode.border=edgesXML({...sf.sides,Bottom:null},sf.fill);
                 merges.push({from:ri,to:Math.min(rows.length,ri+cell.rowSpan),col,span,node:cellNode,sides:sf.sides,fill:sf.fill});
@@ -3896,9 +4399,15 @@ root.Validation={xfa,stages,preflight,grouping};
               const vertical=['middle','bottom'].includes(style.verticalAlign);
               if(vertical||workbench){
                 const text=cellNode.children.length===1&&cellNode.children[0].kind==='text'?cellNode.children[0]:null;
+                const control=cellNode.children.length===1&&cellNode.children[0].kind==='input'&&cellNode.children[0].metrics?cellNode.children[0]:null;
                 // XFA row children may be draws. The row expands the draw to the
                 // tallest cell, so native para.vAlign aligns without coordinates.
-                if(text&&!text.box&&!text.frame&&!text.border&&!text.tokens.some(t=>t.type==='field')&&cell.rowSpan===1&&
+                if(workbench&&control&&cell.rowSpan===1){
+                  // A cell that holds one control is that field, as in a table drawn in Designer.
+                  Object.assign(control,{cellParagraph:true,cellSource:cellNode.source,cellSourceInfo:model.sourceMap[cellNode.source],columnIndex,colSpan:span,w,border:cellNode.border,
+                    cellPadding:{...padding},vAlign:vertical?style.verticalAlign:undefined});
+                  cells.push(control);
+                }else if(text&&!text.box&&!text.frame&&!text.border&&!text.tokens.some(t=>t.type==='field')&&(workbench||cell.rowSpan===1)&&
                     (vertical||!model.sourceMap[text.source]?.controls?.length)){
                   Object.assign(text,{cellParagraph:true,cellSource:cellNode.source,cellSourceInfo:model.sourceMap[cellNode.source],columnIndex,colSpan:span,w,border:cellNode.border});
                   text.metrics.vAlign=style.verticalAlign;
@@ -3907,19 +4416,58 @@ root.Validation={xfa,stages,preflight,grouping};
                 }else {if(vertical)model.issue('FLOW_CELL_VERTICAL_ALIGN','Middle/bottom cell alignment is reproduced only for cells holding a single plain paragraph; other cells are top-aligned.','warning',cell.dataset.source);cells.push(cellNode);}
               }else cells.push(cellNode);
             }
-            rowNodes.push({kind:'row',source:row.dataset.source,repeatHeader:ri===0&&headerCount>0,isLabelRow:row.dataset.labelRow==='1',minH:cssPt(row.style.height),intact:row.dataset.cantSplit==='1',cells});
+            rowNodes.push({kind:'row',source:row.dataset.source,repeatHeader:ri===0&&headerCount>0,isLabelRow:row.dataset.labelRow==='1',minH:cssPt(row.style.height),exact:row.dataset.exactHeight==='1',intact:row.dataset.cantSplit==='1',cells});
           }
           // Center/right tables and table indents are positioned with a zero-content inset wrapper.
-          const inset=align==='center'?Math.max(0,(width-tableWidth)/2):align==='right'?Math.max(0,width-tableWidth):Math.max(0,left);
+          for(const row of rowNodes)if(row.exact){
+            const need=Math.max(0,...row.cells.map(c=>c.kind==='text'&&c.emptyPlaceholder||c.kind==='cell'&&!c.children.length?0:storyHeight([c],c.w)));
+            if(need<=row.minH+1){row.h=row.minH;for(const c of row.cells)if(c.kind==='text'&&c.emptyPlaceholder)c.rowHeight=row.h;else if(c.minH)c.minH=Math.min(c.minH,row.h);}
+          }
+          // XFA rows have no row span. A tall or centred cell merged down the first column
+          // sits beside a nested table that holds the other columns of those rows.
+          for(const g of merges.filter(g=>g.col===0&&g.from>=headerCount&&g.to-g.from>1).reverse()){
+            const covered=rowNodes.slice(g.from,g.to),first=covered[0],host=first.cells[0],vertical=['middle','bottom'].includes(host.metrics?.vAlign);
+            if(!workbench||widths.length<=g.span||merges.some(o=>o!==g&&(o.from<g.from&&o.to>g.from||o.from<g.to&&o.to>g.to)))continue;
+            const tall=storyHeight([host],host.w),beside=Math.max(first.minH||0,...first.cells.slice(1).map(c=>storyHeight([c],c.w)));
+            if(!vertical&&tall<=beside+1)continue;
+            const rest=widths.slice(g.span),inner=rest.reduce((a,b)=>a+b,0),outline=edgesXML(g.sides,g.fill);
+            host.border=outline;
+            const rows=covered.map(r=>({...r,cells:r.cells.slice(1).map(c=>Object.assign(c,{columnIndex:c.columnIndex-g.span}))}));
+            const nested={kind:'table',source:first.source,partIndex:1,w:inner,columnWidths:rest,rows,left:0,align:'left',headerCount:0,nestedRows:true};
+            rowNodes.splice(g.from,g.to-g.from,{kind:'row',source:first.source,partIndex:1,repeatHeader:false,minH:0,intact:covered.every(r=>r.intact),
+              cells:[host,{kind:'cell',source:first.cells[1]?.cellSource||first.cells[1]?.source||first.source,partIndex:1,columnIndex:g.span,colSpan:rest.length,rowSpan:1,w:inner,padding:{left:0,right:0,top:0,bottom:0},border:'',gridGap:false,mergeContinuations:[],children:[nested]}]});
+          }
+          // Before Word 2013 the text of the first column lines up with the paragraphs above,
+          // so the table's outer edge sits in the margin.
+          const outdent=align==='left'&&model.layoutMode<15?cssPt(rows[0]?.cells[0]?.style.paddingLeft):0,edgeLeft=left-outdent;
+          if(align==='left'&&edgeLeft<-0.01){
+            // A flowed object cannot start left of its region. The first column gives up the
+            // difference and draws its outer border where Word has it.
+            const shift=Math.min(-edgeLeft,widths[0]-1);widths[0]-=shift;tableWidth-=shift;
+            for(const row of rowNodes){
+              const cell=row.cells.find(c=>c.columnIndex===0);if(!cell)continue;
+              cell.w-=shift;cell.border=(cell.border||'').replace('</border>',marginXML(-shift,0,0,0)+'</border>');
+              const pad=cell.kind==='cell'?cell.padding:cell.kind==='text'?cell.metrics.padding:cell.cellPadding;
+              pad.left=Math.max(0,pad.left-shift);
+            }
+          }
+          const inset=align==='center'?Math.max(0,(width-tableWidth)/2):align==='right'?Math.max(0,width-tableWidth):Math.max(0,edgeLeft);
           const tableNode={kind:'table',source,w:tableWidth,columnWidths:widths,rows:rowNodes,left:inset,align,widthResolution:resolution,sourceLayout:cs.tableLayout,headerCount:headerCount?1:0};
+          if(el._floating&&tableWidth<width*0.75&&depth===0&&part==='word/document.xml'){
+            const f=el._floating;tableNode.left=0;tableNode.h=storyHeight([tableNode],width);tableNode.x=0;tableNode.y=0;
+            result.push({kind:'float',role:'floating-object',source,w:width,anchor:{h:f.h,v:f.v,dist:f.dist},wrap:'square',children:[tableNode]});continue;
+          }
           if(headerCount)model.issue('FLOW_HEADER_REPEAT','The table header row repeats on following pages using Designer\'s header-row overflow leader.','warning',source);
           result.push(tableNode);
         }
       }
       collapseSpacing(result);
-      const prose=blockSize>1&&depth===0&&part==='word/document.xml'?compactProse(result):result;
+      // Word 2013 and later ignore space before at the top of a page that starts with a break.
+      if(model.layoutMode>=15&&depth===0)result.forEach((n,i)=>{if(n.kind==='break'&&result[i+1]?.metrics)result[i+1].metrics.before=0;});
+      const prose=merge&&blockSize>1&&depth===0&&part==='word/document.xml'?compactProse(result):result;
       return frameGroups(compactBlankParagraphs(prose),width);
     }
+    const tailKeepNext=n=>!!n?.metrics?.keepNext;
     // Footnotes / endnotes as a named group of ordinary paragraphs after a short rule.
     async function notesGroup(type,refs,width,section) {
       const children=[{kind:'rule',role:'note-separator',w:Math.min(144,width),label:'Separator',key:`notes:${type}:${section}:rule`}];
@@ -3930,6 +4478,18 @@ root.Validation={xfa,stages,preflight,grouping};
         children.push(...await blocks(els,width,section,note.part));
       }
       return {kind:'logical',purpose:'notes',role:type+'s',label:type==='footnote'?'Footnotes':'Endnotes',children,w:width,key:`notes:${type}:${section}`};
+    }
+    // Continuous sections on one page can have different side margins. The page's content area
+    // spans the widest of them and every section is inset from it.
+    const regions=[];
+    for(let i=0;i<model.sections.length;){
+      const first=model.sections[i];let j=i+1;
+      const joins=s=>s.type==='continuous'&&['width','height','top','bottom','gutter'].every(k=>s[k]===first[k])&&!model.mirrorMargins&&!model.evenHeaders;
+      while(j<model.sections.length&&joins(model.sections[j]))j++;
+      const run=model.sections.slice(i,j),single=(first.columns||1)===1;
+      const region=run.length>1&&single?{left:Math.min(...run.map(s=>s.left)),right:Math.min(...run.map(s=>s.right))}:{left:first.left,right:first.right};
+      for(const s of run)regions.push(single?region:{left:s.left,right:s.right});
+      i=j;
     }
     model.noteRefs=[];model.noteSeq={footnote:0,endnote:0};model.fieldStacks={};
     try {
@@ -3942,12 +4502,39 @@ root.Validation={xfa,stages,preflight,grouping};
         if(!plan.supported)issue('FLOW_FACING_SECTIONS','Facing-page output currently requires one source section. Word header parity resets within each section; XFA physical parity does not. Multi-section parity must not be guessed.',`Section ${i+1}`);
         if(plan.qualified)model.issue('FLOW_FACING_MASTERS','First/odd/even masters use qualified native duplex pagination. Actual Adobe page selection and print behavior require comparison. No body positions are introduced.','warning',`Section ${i+1}`);
         const prev=model.sections[i-1],sameFrame=prev&&['width','height','top','bottom','left','right','gutter','columns','columnGap'].every(k=>prev[k]===s[k]);
-        const continuous=i>0&&s.type==='continuous'&&sameFrame;
-        if(i>0&&s.type==='continuous'&&!sameFrame)model.issue('FLOW_SECTION_BREAK','A continuous section break that changes page size, margins or columns starts a new page (XFA cannot change the page layout mid-page).','warning',`Section ${i+1}`);
+        // XFA cannot change content areas in the middle of a page. A continuous section with
+        // other margins becomes an inset group; one with columns becomes adjacent groups.
+        const region=regions[i],inset={left:s.left-region.left,right:s.right-region.right},host=sections.findLast(x=>!x.continuous);
+        const inFlow=i>0&&s.type==='continuous'&&!sameFrame&&regions[i-1]===region&&host.columns.widths.length===1;
+        let continuous=i>0&&s.type==='continuous'&&(sameFrame||inFlow);
+        if(i>0&&s.type==='continuous'&&!sameFrame&&!inFlow)model.issue('FLOW_SECTION_BREAK','A continuous section break that changes page size, margins or columns starts a new page (XFA cannot change the page layout mid-page).','warning',`Section ${i+1}`);
         if(i>0&&['oddPage','evenPage'].includes(s.type))model.issue('FLOW_SECTION_BREAK','An odd/even-page section break starts on the next page; no blank page is inserted for page parity.','warning',`Section ${i+1}`);
         const refStart=model.noteRefs.length;
         const els=await model._blocks(s.nodes);sourceSections.push({section:i+1,blocks:els.map(SourceModel.snapshotNode)});
-        const start=all.length,body=await blocks(els,bodyWidth,i+1,'word/document.xml'),masters=[];
+        const start=all.length,body=await blocks(els,bodyWidth,i+1,'word/document.xml',0,!(inFlow&&cols>1)),masters=[];
+        if(model.layoutMode>=15&&i>0&&!continuous){const top=body[0]?.kind==='box'?body[0].children[0]:body[0];if(top?.metrics)top.metrics.before=0;}
+        const geometry=plan.masters[0].geometry;
+        placeFloats(body,bodyWidth,{...s,left:geometry.left,right:geometry.right},s.top,!continuous);
+        if(inFlow&&cols>1){
+          // Word balances the columns when the text goes on below them. Otherwise it fills
+          // the first column before the next one.
+          const heights=body.map(n=>storyHeight([n],bodyWidth)),total=heights.reduce((a,b)=>a+b,0),room=geometry.height*0.62;
+          const balanced=model.sections[i+1]?.type==='continuous',target=balanced?total/cols:room;
+          const parts=[[]];let filled=0;
+          body.forEach((n,k)=>{
+            const hard=n.kind==='break'&&n.type==='column';
+            if(parts.length<cols&&parts.at(-1).length&&(hard||filled+heights[k]/(balanced?2:1)>target)&&!tailKeepNext(parts.at(-1).at(-1))){parts.push([]);filled=0;}
+            if(!hard){parts.at(-1).push(n);filled+=heights[k];}
+          });
+          if(body.some(n=>n.kind==='break'&&n.type==='page')||(balanced?total/cols:total)>geometry.height||parts.some(p=>!p.length))continuous=false;
+          else{
+            if(blockSize>1)parts.forEach((p,k)=>{parts[k]=compactProse(p);});
+            const group={kind:'columns',role:'columns',source:body.find(n=>n.source)?.source,w:fullWidth,key:'columns:'+(i+1),
+              children:parts.map((children,k)=>({kind:'logical',purpose:'column',role:'column',label:'Column '+(k+1),children,w:colWidths[k]+(k<parts.length-1?s.columnGap:0),insetRight:k<parts.length-1?s.columnGap:0,key:'column:'+(i+1)+':'+(k+1)}))};
+            body.splice(0,body.length,group);
+          }
+          if(!continuous)model.issue('FLOW_SECTION_BREAK','A continuous section with columns is too long to share a page with the text above it. It starts a new page.','warning',`Section ${i+1}`);
+        }
         const footnotes=model.noteRefs.slice(refStart).filter(r=>r.type==='footnote');
         if(footnotes.length)body.push(await notesGroup('footnote',footnotes,bodyWidth,i+1));
         if(i===model.sections.length-1){const endnotes=model.noteRefs.filter(r=>r.type==='endnote');if(endnotes.length)body.push(await notesGroup('endnote',endnotes,bodyWidth,i+1));}
@@ -3966,7 +4553,7 @@ root.Validation={xfa,stages,preflight,grouping};
           }
           masters.push(master);
         }
-        sections.push({index:i+1,width:s.width,height:s.height,bodyWidth,fullWidth,columns:{widths:colWidths,gap:s.columnGap},continuous,geometry:s,pagination:plan.relation,qualified:plan.qualified,body,masters,draws:all.slice(start)});
+        sections.push({index:i+1,inset:(inset.left>0.01||inset.right>0.01)&&(cols===1||continuous)?inset:null,region:cols===1||continuous?region:null,width:s.width,height:s.height,bodyWidth,fullWidth,columns:{widths:continuous&&inFlow?[fullWidth]:colWidths,gap:s.columnGap},continuous,geometry:s,pagination:plan.relation,qualified:plan.qualified,body,masters,draws:all.slice(start)});
         onProgress(`Structured section ${i+1}/${model.sections.length} · ${all.length} paragraph/image objects (no text coordinates)`);
         await X.tick();
       }
@@ -3983,14 +4570,15 @@ root.Validation={xfa,stages,preflight,grouping};
       const prefix=scope?'':'$record.';
       const key=(scope?.key||'')+'|'+spec.name;
       const previous=bindings.get(key);
-      if(previous&&previous!==spec.source)model.issue('DUPLICATE_BINDING','Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.','blocker',spec.source);
-      bindings.set(key,spec.source);
+      // Controls that Word maps to the same XML node share one value on purpose.
+      if(previous&&previous.source!==spec.source&&!(spec.mapped&&previous.mapped===spec.mapped))model.issue('DUPLICATE_BINDING','Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.','blocker',spec.source);
+      bindings.set(key,spec);
       n.binding=prefix+spec.name+(spec.kind==='repeat'?'[*]':'');
     }
     result.inputs=result.treeNodes.filter(n=>n.kind==='input');
     result.maintenance.inputCount=result.inputs.length;
     result.maintenance.fieldCaptionCount=result.inputs.filter(n=>n.caption).length;
-    result.options={...result.options,textEncoding,maxParagraphsPerBlock:blockSize};
+    result.options={...result.options,textEncoding,inlineFields,embedSourceInfo,maxParagraphsPerBlock:blockSize};
     const stats=result.maintenance;
     stats.textBlockLimits={...X.BLOCK_LIMITS,paragraphs:blockSize};
     stats.largestBlockParagraphs=0;
@@ -4005,27 +4593,48 @@ root.Validation={xfa,stages,preflight,grouping};
   function nodesXML(nodes,library,policy='auto') {
     return nodes.map(n=>{
       const before=n.sourceBreak?`<breakBefore targetType="${n.sourceBreak.type==='column'?'contentArea':'pageArea'}" startNew="1"/>`:'';
-      const meta=xmlMeta('sourceInfo',root.Maintain?Maintain.metadata(n):{source:n.source})+before;
+      const meta=metaXML(n)+before;
       if(n.kind==='inputRow'){
         const m=n.metrics;
-        return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(m.keepLines,m.keepNext)}${marginXML(m.left,m.right,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
+        return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(m.keepLines,m.keepNext)}${marginXML(n.rowLeft,m.align==='left'?m.right:0,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
+      }
+      if(n.kind==='float')return `<subform name="${n.name}" layout="position" w="${pt(n.w)}" h="0pt">${bind}${meta}${keep(true,true)}${nodesXML(n.children,library,policy)}</subform>`;
+      if(n.kind==='shape'){
+        const f=n.shape,at=n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'',ink=f.stroke?X.cssColor(f.stroke):null,dash={dash:'dashed',sysDash:'dashed',lgDash:'dashed',dot:'dotted',sysDot:'dotted',dashDot:'dashDot'}[f.dash];
+        const edge=ink?`<edge thickness="${pt(X.round(f.strokeWidth))}"${dash?` stroke="${dash}"`:''}><color value="${ink}"/></edge>`:'<edge presence="hidden"/>',fill=f.fill?`<fill><color value="${X.cssColor(f.fill)}"/></fill>`:'';
+        if(['line','straightConnector1'].includes(f.preset))return `<draw name="${n.name}"${at} w="${pt(n.w)}" h="${pt(n.h)}">${meta}<value><line${f.flip?' slope="/"':''}>${edge}</line></value></draw>`;
+        if(!n.children.length)return `<draw name="${n.name}"${at} w="${pt(n.w)}" h="${pt(n.h)}">${meta}<value>${f.preset==='ellipse'?`<arc>${edge}${fill}</arc>`:`<rectangle>${edge}${f.preset==='roundRect'?`<corner radius="${pt(X.round(Math.min(n.w,n.h)*0.1667))}" join="round"/>`:''}${fill}</rectangle>`}</value></draw>`;
+        const i=f.insets;
+        return `<subform name="${n.name}" layout="tb"${at} w="${pt(n.w)}" minH="${pt(n.h)}">${bind}${meta}<border>${edge}${fill}</border>${keep(true)}${marginXML(i.left,i.right,i.top+(n.lead||0),i.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
+      }
+      if(n.kind==='columns')return `<subform name="${n.name}" layout="lr-tb" w="${pt(n.w)}">${bind}${meta}${keep(true)}${nodesXML(n.children,library,policy)}</subform>`;
+      if(n.kind==='pictureLine'){
+        const m=n.metrics,i=n.insets;
+        return `<subform name="${n.name}" layout="position" w="${pt(n.w)}">${bind}${meta}${n.border}${keep(true,m.keepNext)}${marginXML(0,0,i.t,i.b)}${nodesXML(n.children,library,policy)}</subform>`;
       }
       if(n.kind==='input'){
         const f=n.spec,items=(values,save)=>`<items save="${save}">${values.map(v=>'<text>'+esc(v)+'</text>').join('')}</items>`;
         let ui,choices='',type='text';
+        // Word draws no box around a text control. Say so, or the renderer adds its own.
+        const plain='<border presence="hidden"/><margin/>';
         if(f.kind==='checkButton'){
-          ui='<checkButton shape="square" mark="check" size="12pt"/>';
+          ui=`<checkButton shape="square" mark="${f.mark||'cross'}" size="${pt(X.round(n.style.size*0.82))}"><border><edge thickness="0.5pt"/></border><margin/></checkButton>`;
           choices=items(['1','0'],1);
         }else if(f.kind==='choiceList'){
-          ui=`<choiceList open="userControl" textEntry="${f.editable?1:0}"/>`;
+          ui=`<choiceList open="userControl" textEntry="${f.editable?1:0}">${plain}</choiceList>`;
           choices=items(f.options.map(o=>o.label),0)+items(f.options.map(o=>o.value),1);
-        }else if(f.kind==='dateTimeEdit'){ui='<dateTimeEdit/>';type='date';}
-        else ui=`<textEdit multiLine="${f.multiLine?1:0}"/>`;
-        const m=n.metrics,c=n.caption;
-        const layout=m?keep(m.keepLines,m.keepNext)+marginXML(m.left,m.right,m.before,m.after):'';
-        const caption=c?`<caption placement="${c.placement}" reserve="${pt(c.reserve)}">${baseFont(c.style)}<value><text xml:space="preserve">${esc(c.text)}</text></value></caption>`:'';
-        const minHeight=n.h+(m?m.before+m.after:0);
-        return `<field name="${n.name}" w="${pt(n.w)}" minH="${pt(minHeight)}"${f.locked?' access="readOnly"':''}><bind match="dataRef" ref="${esc(n.binding)}"/>${meta}<ui>${ui}</ui>${baseFont(n.style)}<value><${type}>${esc(n.value)}</${type}></value>${choices}${caption}${layout}</field>`;
+        }else if(f.kind==='dateTimeEdit'){ui=`<dateTimeEdit>${plain}</dateTimeEdit>`;type='date';}
+        // Word wraps long answers in every text control, so none of them may clip.
+        else ui=`<textEdit multiLine="1">${plain}</textEdit>`;
+        const m=n.metrics,c=n.caption,cell=n.cellPadding||{left:0,right:0,top:0,bottom:0},tick=f.kind==='checkButton';
+        const above=(m?m.before:0)+cell.top,below=(m?m.after:0)+cell.bottom;
+        const para=`<para${attrs({hAlign:m&&m.align!=='left'?m.align:undefined,vAlign:n.vAlign||(tick?'middle':undefined),lineHeight:tick||n.floating?undefined:pt(n.h)})}/>`;
+        const layout=(n.border||'')+(m?keep(m.keepLines,m.keepNext):'')+marginXML((m?m.left+Math.min(0,m.indent):0)+cell.left,(m?m.right:0)+cell.right,above,below);
+        const caption=c?`<caption placement="${c.placement}" reserve="${pt(c.reserve)}">${baseFont(c.style)}${para}<value><text xml:space="preserve">${esc(c.text)}</text></value></caption>`:'';
+        const picture=displayPicture(f,n.prompt),language=f.kind==='dateTimeEdit'?Fidelity.locale(f.language):null;
+        const extra=(picture?`<format><picture>${esc(picture)}</picture></format>`:'');
+        const place=n.floating?` id="${n.fieldId}" presence="hidden"`:(n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'')+` w="${pt(n.w)}" minH="${pt(n.h+above+below)}"`;
+        return `<field name="${n.name}"${place}${n.colSpan?` colSpan="${n.colSpan}"`:''}${language&&language!==docLocale?` locale="${language}"`:''}${f.locked?' access="readOnly"':''}><bind match="dataRef" ref="${esc(n.binding)}"/>${meta}${assist('',f.alias||n.caption?.text.trim()||'')}<ui>${ui}</ui>${baseFont(n.style)}${para}<value><${type}${f.maxChars?` maxChars="${f.maxChars}"`:''}>${esc(n.value)}</${type}></value>${extra}${choices}${caption}${layout}</field>`;
       }
       if(n.control?.spec?.kind==='repeat')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}"><bind match="dataRef" ref="${esc(n.binding)}"/><occur min="1" initial="1" max="-1"/>${meta}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='text')return paragraphXML(n,library,policy);
@@ -4033,19 +4642,21 @@ root.Validation={xfa,stages,preflight,grouping};
       // A horizontal line object, as Designer writes it (zero height, line value).
       if(n.kind==='rule')return `<draw name="${n.name}" w="${pt(n.w)}" h="0pt">${meta}<value><line><edge thickness="0.5pt"/></line></value></draw>`;
       if(n.kind==='break')return `<subform name="${n.name||'sfPageBreak'}" layout="tb">${bind}${meta}<breakBefore targetType="${n.type==='column'?'contentArea':'pageArea'}" startNew="1"/></subform>`;
-      if(n.kind==='logical')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${marginXML(n.insetLeft||0,0,n.purpose==='notes'?12:0,0)}${nodesXML(n.children,library,policy)}</subform>`;
-      if(n.kind==='box'){const o=n.outer;return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${marginXML(o.left,o.right,o.top,o.bottom)}${nodesXML(n.children,library,policy)}</subform>`;}
+      if(n.kind==='logical')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${marginXML(n.insetLeft||0,n.insetRight||0,n.purpose==='notes'?12:0,0)}${nodesXML(n.children,library,policy)}</subform>`;
+      if(n.kind==='box'){return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(false,n.groupKeepNext)}${nodesXML(n.children,library,policy)}</subform>`;}
       if(n.kind==='group'){
         const m=n.metrics;return `<subform name="${n.name||'sfFigure'}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(m.keepLines,m.keepNext)}${marginXML(m.left,m.right,m.before,m.after)}${nodesXML(n.children,library,policy)}</subform>`;
       }
       if(n.kind==='counter')return `<field name="${n.name}" id="${n.fieldId}" access="readOnly" presence="hidden">${bind}${meta}<ui><textEdit/></ui><value><text>${esc(n.cached)}</text></value><event activity="ready" ref="$layout"><script contentType="application/x-javascript" runAt="both">${esc(n.program)}<\/script></event></field>`;
       if(n.kind==='dynamic')return `<subform name="${n.name}" layout="tb" w="${pt(n.w)}">${bind}${meta}${keep(n.keepLines,n.keepNext)}${nodesXML(n.children,library,policy)}</subform>`;
-      if(n.kind==='row')return `<subform name="${n.name}" layout="row"${n.minH?` minH="${pt(n.minH)}"`:''}>${bind}${meta}${keep(n.intact)}${nodesXML(n.cells,library,policy)}</subform>`;
-      if(n.kind==='cell')return `<subform name="${n.name}" layout="tb" colSpan="${n.colSpan}" w="${pt(n.w)}">${bind}${meta}${keep()}${n.border}${marginXML(n.padding.left,n.padding.right,n.padding.top,n.padding.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
+      if(n.kind==='row')return `<subform name="${n.name}" layout="row"${n.h?` h="${pt(n.h)}"`:n.minH?` minH="${pt(n.minH)}"`:''}>${bind}${meta}${assist(n.repeatHeader||n.isLabelRow?'TH':'')}${keep(n.intact)}${nodesXML(n.cells,library,policy)}</subform>`;
+      // An empty cell needs content, or a renderer may drop it and shift the row.
+      if(n.kind==='cell'&&!n.children.length)return `<draw name="${n.name}" w="${pt(n.w)}" minH="${pt(n.minH||0)}" colSpan="${n.colSpan}">${meta}${n.border}<value><text/></value></draw>`;
+      if(n.kind==='cell')return `<subform name="${n.name}" layout="tb" colSpan="${n.colSpan}" w="${pt(n.w)}"${n.minH?` minH="${pt(n.minH)}"`:''}>${bind}${meta}${keep()}${n.border}${marginXML(n.padding.left,n.padding.right,n.padding.top,n.padding.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='table'){
         // Designer's repeating header row: an overflow leader naming the first row.
         const leader=n.headerCount&&n.rows[0]?`<overflow leader="${n.rows[0].name}[0]"/>`:'';
-        return `<subform name="${n.name}" layout="table" w="${pt(n.w)}" columnWidths="${n.columnWidths.map(pt).join(' ')}">${bind}${meta}${keep()}${leader}${nodesXML(n.rows,library,policy)}</subform>`;
+        return `<subform name="${n.name}" layout="table"${n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:''} w="${pt(n.w)}" columnWidths="${n.columnWidths.map(pt).join(' ')}">${bind}${meta}${keep()}${leader}${nodesXML(n.rows,library,policy)}</subform>`;
       }
       throw new Error('Unknown flow node type: '+n.kind);
     }).join('');
@@ -4070,6 +4681,7 @@ root.Validation={xfa,stages,preflight,grouping};
     };
     return '<?xml version="1.0" encoding="UTF-8"?>\n'+format(doc.documentElement,0)+'\n';
   }
+  const blankCells=flow=>flow.treeNodes.filter(n=>n.kind==='cell'&&!n.children.length).length;
   function validate(xml,flow){
     const doc=X.xml(xml,'Generated flowed XDP'),ns='http://www.xfa.org/schema/xfa-template/3.3/',draws=Array.from(doc.getElementsByTagNameNS(ns,'draw')),subs=Array.from(doc.getElementsByTagNameNS(ns,'subform'));
     const fields=Array.from(doc.getElementsByTagNameNS(ns,'field'));
@@ -4098,7 +4710,7 @@ root.Validation={xfa,stages,preflight,grouping};
         if(!field||child('bind')?.getAttribute('match')!=='dataRef'||child('bind').getAttribute('ref')!==input.binding||
           child('ui')?.firstElementChild?.localName!==input.spec.kind||child('value')?.textContent!==input.value||
           (field.getAttribute('access')==='readOnly')!==input.spec.locked)return false;
-        const caption=child('caption'),source=flow.paragraphContracts[input.paragraphId-1]?.fieldCaption;
+        const caption=child('caption'),source=flow.paragraphContracts[input.paragraphId-1]?.fieldCaptions?.[input.captionIndex];
         if(!!source!==!!caption||source&&(caption.getAttribute('placement')!==source.placement||
           caption.getAttribute('reserve')!==pt(source.reserve)||
           [...caption.children].find(c=>c.localName==='value')?.textContent!==source.text))return false;
@@ -4114,12 +4726,12 @@ root.Validation={xfa,stages,preflight,grouping};
         return children.some(c=>c.localName==='bind'&&c.getAttribute('ref')===n.binding)&&
           children.some(c=>c.localName==='occur'&&c.getAttribute('max')==='-1');
       }),
-      fieldCaptionsPreserved:flow.paragraphContracts.filter(c=>c.fieldCaption).length===doc.getElementsByTagNameNS(ns,'caption').length,
+      fieldCaptionsPreserved:flow.paragraphContracts.reduce((sum,c)=>sum+(c.fieldCaptions?.length||0),0)===doc.getElementsByTagNameNS(ns,'caption').length,
       counterFieldsAccountedFor:fields.length===(flow.counterCount||0)+(flow.inputs?.length||0)&&doc.getElementsByTagNameNS(ns,'script').length===(flow.counterCount||0),
       localFloatingFieldReferencesResolve:Array.from(doc.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','span')).filter(n=>n.hasAttributeNS('http://www.xfa.org/schema/xfa-data/1.0/','embed')).every(n=>{const ref=n.getAttributeNS('http://www.xfa.org/schema/xfa-data/1.0/','embed');return ref.startsWith('#')&&ids.get(ref.slice(1))?.localName==='field';}),
       overflowLeadersResolve:Array.from(doc.getElementsByTagNameNS(ns,'overflow')).every(n=>{const ref=n.getAttribute('leader');if(!ref)return true;const m=/^([A-Za-z_][A-Za-z0-9_]*)\[0\]$/.exec(ref);return m&&[...n.parentElement.children].some(c=>c.localName==='subform'&&c.getAttribute('layout')==='row'&&c.getAttribute('name')===m[1]);}),
       internalPrototypeReferencesResolve:Array.from(doc.querySelectorAll('[use]')).every(n=>{const u=n.getAttribute('use'),p=ids.get(u.slice(1));return u.startsWith('#')&&p&&p.localName===n.localName;}),
-      noExternalPrototypeReferences:doc.querySelectorAll('[usehref]').length===0,sourceDrawCountPreserved:draws.filter(d=>[...d.children].some(v=>v.localName==='value'&&[...v.children].some(c=>['text','exData','image'].includes(c.localName)))).length===flow.objectCount};
+      noExternalPrototypeReferences:doc.querySelectorAll('[usehref]').length===0,sourceDrawCountPreserved:draws.filter(d=>[...d.children].some(v=>v.localName==='value'&&[...v.children].some(c=>['text','exData','image'].includes(c.localName)))).length===flow.objectCount+blankCells(flow)};
     for(const [key,ok] of Object.entries(results))if(!ok)throw new Error('Generated XDP failed structural check: '+key);
     flow.structuralChecks=results;ParagraphIntegrity.verify(flow,doc);TextIntegrity.verifyGenerated(xml,flow);return results;
   }
@@ -4129,13 +4741,13 @@ root.Validation={xfa,stages,preflight,grouping};
     ParagraphIntegrity.verify(flow);
     for(const rec of flow.objects){delete rec.prototypeRefs;delete rec.textSerialization;}
     const prototypes=new Map(),library=flow.options?.sharedStyles?{ref(type,xml,label,owner){const key=type+':'+label+':'+xml;let p=prototypes.get(key);if(!p){p={id:'Style_'+type+'_'+Maintain.slug(label||'Default')+'_'+Maintain.hash(key),type,label:label||'Default',xml};prototypes.set(key,p);}if(owner){owner.prototypeRefs=owner.prototypeRefs||{};owner.prototypeRefs[type]=p.id;}return `<${type} use="#${p.id}"/>`;}}:null;
-    docLocale=flow.locale||'en_US';faceMetrics=flow.fontFaces||[];
-    flow.treeNodes.filter(n=>n.kind==='counter').forEach((helper,i)=>{helper.fieldId='FloatingField_'+String(i+1).padStart(3,'0');});
+    docLocale=flow.locale||'en_US';faceMetrics=flow.fontFaces||[];traceObjects=!!flow.options?.embedSourceInfo;
+    flow.treeNodes.filter(n=>n.kind==='counter'||n.floating).forEach((helper,i)=>{helper.fieldId='FloatingField_'+String(i+1).padStart(3,'0');});
     for(const helper of flow.treeNodes.filter(n=>n.kind==='counter')){
       const rec=helper.owner,section=flow.sections[rec.section-1];
-      let restart=flow.sections[0],start=1;
-      for(const candidate of flow.sections.slice(0,rec.section))if(candidate.geometry.pageStart!==null&&candidate.geometry.pageStart!==undefined){restart=candidate;start=Number(candidate.geometry.pageStart);}
-      helper.config={draw:rec.name,sectionPath:section.path,restartPath:restart.path,start,type:helper.counter.type,format:helper.counter.format};
+      let restart=flow.sections[0],start=1,restarts=false;
+      for(const candidate of flow.sections.slice(0,rec.section))if(candidate.geometry.pageStart!==null&&candidate.geometry.pageStart!==undefined){restart=candidate;start=Number(candidate.geometry.pageStart);restarts=restarts||candidate!==flow.sections[0];}
+      helper.config={draw:rec.name,sectionPath:section.path,restartPath:restart.path,start,restarts,type:helper.counter.type,format:helper.counter.format};
       helper.program=Native.counterProgram(helper.config);
     }
     // Isolate each section's facing-page candidates in its own duplex page set.
@@ -4143,7 +4755,7 @@ root.Validation={xfa,stages,preflight,grouping};
     const masters=flow.sections.map(s=>{
       const pages=s.masters.map(m=>{
       const g=s.geometry,frame=m.geometry;
-      const area=(kind,nodes)=>nodes.length?`<subform name="${m[kind.toLowerCase()+'Node']?.name||'sf'+kind}" layout="tb" x="${pt(frame.left)}" y="${pt(kind==='Header'?g.header:g.height-g.footer)}" w="${pt(s.fullWidth||s.bodyWidth)}"${kind==='Footer'?' anchorType="bottomLeft"':''}>${bind}${m[kind.toLowerCase()+'Node']?xmlMeta('sourceInfo',Maintain.metadata(m[kind.toLowerCase()+'Node'])):''}${keep(true)}${nodesXML(nodes,library,flow.options?.textEncoding)}</subform>`:'';
+      const area=(kind,nodes)=>nodes.length?`<subform name="${m[kind.toLowerCase()+'Node']?.name||'sf'+kind}" layout="tb" x="${pt(frame.left)}" y="${pt(kind==='Header'?g.header:g.height-g.footer)}" w="${pt(s.fullWidth||s.bodyWidth)}"${kind==='Footer'?' anchorType="bottomLeft"':''}>${bind}${m[kind.toLowerCase()+'Node']?metaXML(m[kind.toLowerCase()+'Node']):''}${keep(true)}${nodesXML(nodes,library,flow.options?.textEncoding)}</subform>`:'';
       const floats=(m.floats||[]).map(f=>({f,...floatPosition(f,g,frame)}));
       // Word pushes the body down when the header is taller than the top margin
       // (and up when the footer is taller than the bottom margin).
@@ -4151,13 +4763,15 @@ root.Validation={xfa,stages,preflight,grouping};
       const headerBottom=m.header.length?g.header+storyHeight(m.header,fw):0,footerTop=m.footer.length?g.height-g.footer-storyHeight(m.footer,fw):g.height;
       const top=Math.max(frame.top,headerBottom),bottom=Math.min(frame.top+frame.height,footerTop),bodyH=Math.max(72,bottom-top);
       if(top>frame.top+0.5||bottom<frame.top+frame.height-0.5)m.bodyAdjusted={top,height:bodyH};
-      const floatXML=list=>list.map(({f,x,y})=>`<draw name="${f.name}" x="${pt(x)}" y="${pt(y)}" w="${pt(f.w)}" h="${pt(f.h)}">${xmlMeta('sourceInfo',Maintain.metadata(f))}<value><image contentType="${f.mime}" transferEncoding="base64" aspect="none">${f.data.split(',')[1]}</image></value></draw>`).join('');
+      const floatXML=list=>list.map(({f,x,y})=>`<draw name="${f.name}" x="${pt(x)}" y="${pt(y)}" w="${pt(f.w)}" h="${pt(f.h)}">${metaXML(f)}<value><image contentType="${f.mime}" transferEncoding="base64" aspect="none">${f.data.split(',')[1]}</image></value></draw>`).join('');
       return `<pageArea name="${m.name}" id="${m.id}"${m.qualified?` oddOrEven="${m.parity}" pagePosition="${m.pagePosition}"`:""}>${m.qualified?"":`<occur min="0" max="${m.type==='first'?1:-1}"/>`}<medium short="${pt(Math.min(g.width,g.height))}" long="${pt(Math.max(g.width,g.height))}" orientation="${g.width>g.height?'landscape':'portrait'}"/>${contentAreas(m,s,frame)}${pageBorderXML(g,frame,m)}${floatXML(floats.filter(p=>p.f.anchor?.behind))}${area('Header',m.header)}${area('Footer',m.footer)}${floatXML(floats.filter(p=>!p.f.anchor?.behind))}</pageArea>`;
       }).join('');
       return nestedDuplex?'<pageSet relation="duplexPaginated">'+pages+'</pageSet>':pages;
     }).join('');
     // A continuous section with the same page layout continues on the current page.
-    const content=flow.sections.map((s,i)=>`<subform name="${s.name||'sfBodySection'+s.index}" layout="tb" w="${pt(s.bodyWidth)}">${bind}${xmlMeta('sourceInfo',Maintain.metadata(s))}${keep()}${nestedDuplex?`<breakBefore targetType="pageArea" target="#${s.masters[0].id}"${i?' startNew="1"':''}/>`:s.qualified?"":`${s.continuous?'':`<breakBefore targetType="pageArea" target="#${s.masters[0].id}"${i?' startNew="1"':''}/>`}<overflow target="#${s.masters[s.masters.length-1].id}"/>`}${nodesXML(s.body,library,flow.options?.textEncoding)}</subform>`).join('');
+    // Overflow needs no target: the ordered page set moves from a first-page master to the
+    // default one and then repeats it. A target here would override the header rows of tables.
+    const content=flow.sections.map((s,i)=>`<subform name="${s.name||'sfBodySection'+s.index}" layout="tb" w="${pt(s.inset?s.fullWidth+s.inset.left+s.inset.right:s.columns.widths.length===1?s.fullWidth:s.bodyWidth)}">${bind}${metaXML(s)}${keep()}${s.inset?marginXML(s.inset.left,s.inset.right,0,0):''}${nestedDuplex?`<breakBefore targetType="pageArea" target="#${s.masters[0].id}"${i?' startNew="1"':''}/>`:s.qualified||s.continuous?"":`<breakBefore targetType="pageArea" target="#${s.masters[0].id}"${i?' startNew="1"':''}/>`}${nodesXML(s.body,library,flow.options?.textEncoding)}</subform>`).join('');
     flow.textSerialization={policy:flow.options?.textEncoding||'auto',nativeTextObjects:flow.objects.filter(r=>r.textSerialization?.kind==='native-text').length,richTextObjects:flow.objects.filter(r=>r.textSerialization?.kind==='rich-text').length,sharedStyles:!!flow.options?.sharedStyles,adobeRenderingVerified:false};
     const meta={textSerialization:flow.textSerialization,application:'DOCX XDP Local',version:X.VERSION,mode:'native-flow',layout:'semantic-flow',sourceSHA256:hash,fidelity:'UNVERIFIED_IN_ADOBE',pageCount:null,sectionCount:flow.sections.length,maintenance:flow.maintenance};
     const proto=prototypes.size?'<proto>'+[...prototypes.values()].map(p=>p.xml.replace('<'+p.type,'<'+p.type+' id="'+p.id+'"')).join('')+'</proto>':'';
@@ -4174,7 +4788,10 @@ root.Validation={xfa,stages,preflight,grouping};
   }
   function contentAreas(m,s,frame) {
     const top=m.bodyAdjusted?.top??frame.top,h=m.bodyAdjusted?.height??frame.height,widths=s.columns?.widths||[frame.width];
-    if(widths.length<2)return `<contentArea name="${m.contentNames[0]}" x="${pt(frame.left)}" y="${pt(top)}" w="${pt(frame.width)}" h="${pt(h)}"/>`;
+    if(widths.length<2){
+      const inset=s.inset||{left:0,right:0};
+      return `<contentArea name="${m.contentNames[0]}" x="${pt(frame.left-inset.left)}" y="${pt(top)}" w="${pt(frame.width+inset.left+inset.right)}" h="${pt(h)}"/>`;
+    }
     let x=frame.left;
     return widths.map((w,i)=>{const xml=`<contentArea name="${m.contentNames[i]}" x="${pt(x)}" y="${pt(top)}" w="${pt(w)}" h="${pt(h)}"/>`;x+=w+s.columns.gap;return xml;}).join('');
   }
@@ -4188,21 +4805,24 @@ root.Validation={xfa,stages,preflight,grouping};
     const edge=k=>sd[k]?`<edge thickness="${pt(wd(k))}"${sd[k].stroke&&sd[k].stroke!=='solid'?` stroke="${sd[k].stroke}"`:''}>${X.cssColor(sd[k].color,'0,0,0')!=='0,0,0'?`<color value="${X.cssColor(sd[k].color,'0,0,0')}"/>`:''}</edge>`:'<edge presence="hidden"/>';
     return `<draw name="drawPageBorder" x="${pt(l)}" y="${pt(t)}" w="${pt(r-l)}" h="${pt(b-t)}"><value><rectangle>${['top','right','bottom','left'].map(edge).join('')}</rectangle></value></draw>`;
   }
-  // Height estimate for header/footer stories (short, mostly single-line text):
-  // exact line heights, wrapping approximated at half an em per character.
+  // Height estimate from exact line heights and measured wrapping.
   function storyHeight(nodes,width) {
     let h=0;
     for(const n of nodes){
       if(n.kind==='text'){
-        const m=n.metrics,lh=lineMetrics(n),w=Math.max(20,(n.box?.w||n.w||width)-m.left-m.right);
-        const lines=n.text.split('\n').reduce((sum,l)=>sum+Math.max(1,Math.ceil(l.length*m.base.size*0.5/w)),0);
-        const pad=n.box?n.box.above+n.box.below+n.box.insets.t+n.box.insets.b:m.before+m.after+m.padding.top+m.padding.bottom;
+        const m=n.metrics;
+        if(n.paragraphs){h+=n.paragraphs.reduce((sum,p)=>sum+storyHeight([p],n.w||width),0);continue;}
+        const lh=lineMetrics(n),lines=wrappedLines(n,n.w||width);
+        const pad=n.box?n.box.insets.t+n.box.insets.b:m.before+m.after+m.padding.top+m.padding.bottom;
         h+=pad+lines*lh.line+lh.extraBelow+(m.spacingBefore||0)+(m.spacingAfter||0);
-      }else if(n.kind==='image')h+=n.h;
+      }else if(n.kind==='image'){const i=pictureInsets(n);h+=n.h+i.t+i.b;}
+      else if(n.kind==='float')continue;
+      else if(n.kind==='shape')h+=n.h;
+      else if(n.kind==='pictureLine')h+=n.insets.t+n.insets.b+Math.max(...n.children.map(c=>(c.y||0)+storyHeight([c],n.w)));
       else if(n.kind==='input')h+=n.h+(n.metrics?n.metrics.before+n.metrics.after:0);
       else if(n.kind==='inputRow')h+=n.metrics.before+n.metrics.after+Math.max(...n.children.map(c=>storyHeight([c],c.w)));
       else if(n.kind==='table')h+=n.rows.reduce((sum,r)=>sum+Math.max(r.minH||0,0,...r.cells.map(c=>c.kind==='text'?storyHeight([c],c.w):storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0))),0);
-      else if(n.children)h+=storyHeight(n.children,n.w||width)+(n.outer?n.outer.top+n.outer.bottom:0);
+      else if(n.children)h+=storyHeight(n.children,n.w||width);
     }
     return h;
   }
@@ -4233,7 +4853,7 @@ root.Validation={xfa,stages,preflight,grouping};
     return flow.sections.map(s=>({section:s.index,widthPt:s.width,heightPt:s.height,contentWidthPt:s.bodyWidth,
       objects:s.draws.map(({tokens,xml,border,data,metrics,...r})=>({...r,metrics,inlineStyleRuns:tokens?.filter(t=>t.type==='text').length,embeddedImageBytes:data?Math.floor(data.length*3/4):undefined}))}));
   }
-  root.Flow={build,createXDP,audit,validate,prettyXML,textPlan,lineMetrics,blankSpacingHeight};
+  root.Flow={blankCells,build,createXDP,audit,validate,prettyXML,textPlan,lineMetrics,blankSpacingHeight};
 })(window);
 
 /* Independent, synthetic XFA construction ladder. No source documents or scripts.
@@ -4278,8 +4898,8 @@ root.Validation={xfa,stages,preflight,grouping};
 })(window);
 </script><script>/* Public no-preview API. Parsing uses XML DOM; no HTML element/style/layout required. */
 (function(root){'use strict';
-async function convert(file,{strict=true,workbench=true,maxParagraphsPerBlock,grouping=true,sharedStyles=false,textEncoding='auto',profile=null,overrides=null,fontFaces=[],timeStamp=null}={}){
- const model=await DocxModel.load(file),flow=await Flow.build(model,{workbench,maxParagraphsPerBlock,grouping,sharedStyles,profile,textEncoding,overrides});flow.fontFaces=fontFaces;
+async function convert(file,{strict=true,workbench=true,inlineFields='floating',embedSourceInfo=false,maxParagraphsPerBlock,grouping=true,sharedStyles=false,textEncoding='auto',profile=null,overrides=null,fontFaces=[],timeStamp=null}={}){
+ const model=await DocxModel.load(file),flow=await Flow.build(model,{workbench,inlineFields,embedSourceInfo,maxParagraphsPerBlock,grouping,sharedStyles,profile,textEncoding,overrides});flow.fontFaces=fontFaces;
  if(overrides){const audit=Regeneration.applyOverrides(flow,overrides);if(audit.conflicts.length||audit.unmatched.length)throw Object.assign(new Error('Override profile conflicts with source; no override changes were applied.'),{overrideAudit:audit});}
  const xml=Flow.createXDP(flow,{hash:model.hash,timeStamp}),fonts=Typography.audit(flow,fontFaces);
  const missing=fonts.filter(f=>f.missingCodepoints?.length);if(missing.length)model.issue('FONT_MISSING_GLYPHS','An inspected local font face lacks required source glyphs.','blocker');
