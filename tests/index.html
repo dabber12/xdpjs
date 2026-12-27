@@ -14,7 +14,9 @@ a{color:#126959}li{margin:.4rem 0}pre{white-space:pre-wrap;color:#912322}
 <script src="regression.js"></script>
 <script>
 const frame = document.createElement('iframe');
-frame.hidden = true;
+// Outside the view instead of hidden, because a hidden page cannot hold keyboard focus.
+frame.title = 'FormSync under test';
+frame.style.cssText = 'position:absolute;left:-10000px;width:1100px;height:900px';
 frame.onload = async () => {
   const status = document.querySelector('#status');
   try {

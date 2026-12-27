@@ -8,6 +8,8 @@ Open **FormSync.html** in a modern browser, choose a DOCX, convert it and save t
 
 - A heading with content creates a named subform such as `sfPersonalDetails`. The heading itself remains editable. Nested heading levels define nested groups.
 - Consecutive body paragraphs with compatible formatting share small, editable rich-text objects. Each source paragraph remains a separate XHTML paragraph. A Word paragraph is never spread over several text objects, unless it contains a page break or a picture that cannot share its line. Hard breaks, bookmarks, lists, blank lines, controls, paragraph keep rules and changes in paragraph style separate blocks. Where a blank line becomes spacing, its source remains in the structure report.
+- The items of one list share a text object, up to 15 items or 3,000 characters. List numbers are typed text. Turn on **Number simple lists automatically**, or `{automaticLists: true}`, to write real XFA lists that renumber themselves. This applies to bullets and to plain sequences such as `1.`, `a.` or `iv.` that start at the first number. The form viewer then places the numbers.
+- Turn on **Share fonts and paragraph settings**, or `{sharedStyles: true}`, to define each look once in the template's `proto` section, for example `font_Heading1` or `para_Normal`. Objects refer to it with `use`. Edit the definition in the XML source to change every text of that style. Direct values are the default, because the use of shared definitions has not been checked in Adobe.
 - Put a short label and one control in the same Word paragraph to get a native caption. The text after a tick box becomes its caption, also when a line holds several boxes. Several labels and controls on one line, with or without tab stops, share one row. For untagged controls a caption can supply the visible object name, while the data binding stays independent.
 - A control inside a sentence that wraps becomes a floating field: the sentence stays one text object and shows the merged or default value in place. Users cannot type into it on screen. Clear **Keep sentences with controls together**, or use `Converter.convert(file, {inlineFields: 'fillable'})`, to give each control its own line instead.
 - The converter keeps native table rows and columns. A cell that holds text or one control is that text or field, without a wrapper. Several paragraphs in one cell share one object. A tall or centred cell merged down the first column sits beside a nested table with the rows it spans. It attaches a hard break to a suitable existing group or keeps a dedicated break when the next object cannot carry it.
@@ -51,6 +53,8 @@ Generated names start with the object type followed by its purpose in PascalCase
 
 After conversion, open **Details & tools → Hierarchy & names**. Search by path, caption or binding. Select an object to inspect or rename it, and save a naming profile to reuse on the next conversion. **Save structure** lists the original Word paths for each combined block. Naming profiles from earlier exports can keep individually named paragraphs separate. Check the unmatched count when changing modes or block sizes. A saved block name is skipped if the new block has different content.
 
+The XDP includes a data description: the names and repeats of the XML that its fields read, but no data. Designer and developers can build matching data from it.
+
 The template contains no tracing data. **Save structure** has the full source map, and `Converter.convert(file, {embedSourceInfo: true})` writes it into the objects as before.
 
 **Upgrading from 9.2 or earlier** changes automatically generated object paths in both modes. To preserve previous body object names for external scripts, load the saved naming profile with the same grouping and block size. Review unmatched objects and references to master pages and content areas. To keep separate paragraphs and wrappers, clear **Optimise for Workbench** or use `Converter.convert(file, {workbench: false})`. Choosing `textEncoding: 'native-only'` also disables paragraph consolidation and stops export when rich text is required.
@@ -93,10 +97,13 @@ XFA has no equivalent for some Word features. All of these except the justified 
 - Text beside a floating object is narrowed by whole paragraphs. It does not wrap line by line.
 - Highlighted words get a coloured band only when their paragraph fits on one line.
 - Short sections with columns share a page with the text around them and split between paragraphs. Longer ones start a new page.
-- Rotated cell text, right-to-left text, equations, charts and SmartArt are not converted.
+- Rotated cell text is converted in ordinary cells and in cells merged down the first column. Other merged cells stay horizontal. A row with rotated text and no set height becomes as tall as its longest rotated line.
+- Right-to-left text, equations, charts and SmartArt are not converted.
 
 ## Strict export and drafts
 
+- **Complete, layout differs** means that all text was converted, but the form looks different from Word in the places that the notes list.
+- A naming profile records the document it came from. The page asks before it uses the names for another document.
 - After conversion, FormSync reads the Word file again and compares its words with the form. Missing text blocks strict export, even if the converter itself did not notice the loss.
 - Duplicate bindings, invalid dates, ambiguous controls and unsupported repeat structures require review. Use a single template item, with a separate data record for each instance.
 - Normal vertical merges use matching cells below the start cell. A populated continuation blocks strict export. A draft appends its content to the starting cell.

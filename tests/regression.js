@@ -581,8 +581,109 @@ async function runRegression(app, report = console.log, capture = () => {}) {
       '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num></w:numbering>';
     const item=(num,t,mark='')=>para(`<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${num}"/></w:numPr>${mark}</w:pPr>`+run(t));
     const out=await Converter.convert(await make('lists',item(1,'Apples')+item(2,'Pears')+para('<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:rPr><w:del w:id="1" w:author="A"/></w:rPr></w:pPr><w:del w:id="2" w:author="A"><w:r><w:delText>Gone</w:delText></w:r></w:del>')+item(1,'Plums')+item(3,'Restart'),{...settings(15),numbering}));
-    eq(out.flow.objects.map(o=>o.text.replace('\t',' ')),['1. Apples','2. Pears','3. Plums','1. Restart']);
+    // The items of one list share a text object, with one XHTML paragraph each.
+    eq(out.flow.objects.map(o=>(o.paragraphs||[o]).map(p=>p.text.replace('\t',' '))),[['1. Apples','2. Pears','3. Plums'],['1. Restart']]);
+    eq(out.flow.objects[0].name,'txtApplesNumberedList');
+    // Real lists are optional. They hold no typed numbers, and a list that Word continues later stays typed.
+    const automatic=async(name,body)=>parse(await Converter.convert(await make(name,body,{...settings(15),numbering}),{automaticLists:true}));
+    const real=await automatic('native',item(1,'Apples')+item(1,'Pears'));
+    const ol=real.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','ol')[0];
+    eq(ol.getAttribute('style'),'list-style-type:decimal');
+    eq([...ol.children].map(li=>li.localName+':'+li.textContent),['li:Apples','li:Pears']);
+    const continued=await automatic('continued',item(1,'Apples')+item(1,'Pears')+para(run('Text between'))+item(1,'Plums'));
+    eq(continued.getElementsByTagNameNS('http://www.w3.org/1999/xhtml','ol').length,0);
+    eq(all(continued,'draw').at(-1).textContent.trim(),'3.Plums');
     report('List numbers continue across instances, restart on request and skip deleted items');
+  }
+  {
+    // Rotated cells: one rotated text whose line length is the row height.
+    const cell=(t,direction='',extra='')=>`<w:tc><w:tcPr>${extra}${direction?`<w:textDirection w:val="${direction}"/>`:''}</w:tcPr>${para(run(t))}</w:tc>`;
+    const table=(grid,rows)=>`<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${grid.map(g=>`<w:gridCol w:w="${g}"/>`).join('')}</w:tblGrid>${rows.map(([h,cells])=>`<w:tr>${h?`<w:trPr><w:trHeight w:val="${h}"/></w:trPr>`:''}${cells}</w:tr>`).join('')}</w:tbl>`;
+    const out=await Converter.convert(await make('rotated',table([1000,1000,3000],[[1800,cell('Upwards','btLr')+cell('Downwards','tbRl')+cell('Plain')]])+para('')+
+      table([800,3000],[[600,cell('Income','btLr','<w:vMerge w:val="restart"/>')+cell('First')],[600,cell('','btLr','<w:vMerge/>')+cell('Second')],[600,cell('','btLr','<w:vMerge/>')+cell('Third')]]),settings(15)));
+    const doc=parse(out),turned=all(doc,'draw').filter(d=>d.hasAttribute('rotate'));
+    eq(turned.map(d=>[d.textContent.trim(),d.getAttribute('rotate'),points(d,'x'),points(d,'y'),points(d,'w')]),
+      [['Upwards','90',5,90,90],['Downwards','270',45,0,90],['Income','90',5,90,90]]);
+    eq(turned.map(d=>points(d.parentElement,'h')),[90,90,90]);
+    eq([...out.model.warnings.keys()].filter(c=>c.startsWith('CELL_')),[]);
+    // The set height of a row is also on its first cell, so every renderer draws the cells that tall.
+    const rows=all(doc,'subform').filter(r=>r.getAttribute('layout')==='row'&&points(r,'minH')===30);
+    eq(rows.map(r=>points([...r.children].find(c=>c.localName==='draw'),'minH')),[30,30,30]);
+    report('Rotated cells keep their direction, and cells are as tall as their row');
+  }
+  {
+    // Data description: names and repeats of the XML that the form reads.
+    const row=sdt('Line','<w15:repeatingSectionItem/>',para(sdt('SKU','<w:text/>',run('ABC'))));
+    const file=await make('data',para(run('Name ')+sdt('Customer','<w:text/>',run('Ann')))+sdt('Lines','<w15:repeatingSection/>',row)+para(sdt('Notes','<w:text/>',run('None'))));
+    const out=await Converter.convert(file),doc=parse(out),dd='http://ns.adobe.com/data-description/';
+    const description=doc.getElementsByTagNameNS(dd,'dataDescription')[0],record=description.firstElementChild;
+    eq([description.getAttributeNS(dd,'name'),record.localName],['sfData','sfData']);
+    eq([...record.children].map(e=>[e.localName,e.getAttributeNS(dd,'maxOccur'),[...e.children].map(c=>c.localName)]),[['Customer',null,[]],['Lines','-1',['SKU']],['Notes',null,[]]]);
+    eq(app.PreviewProfile.eligibility(out.xml).eligible,true);
+    eq(app.PreviewProfile.eligibility(out.xml.replace('<Notes/>','<Notes>private</Notes>')).eligible,false);
+    eq(app.Validation.xfa(out.xml.replace('<Notes/>','')).findings.map(f=>f.code),['DATA_DESCRIPTION']);
+    eq(parse(await Converter.convert(await make('nodata',para(run('Text only'))))).getElementsByTagNameNS(dd,'dataDescription').length,0);
+    report('The XDP describes the data that its fields read');
+  }
+  {
+    // Shared styles: one definition per look. The leading is not repeated in the text.
+    const bold='<w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r>';
+    const file=await make('shared',para(run('First '))+para('<w:pPr><w:jc w:val="center"/></w:pPr>'+run('Second ')+bold)+para('<w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:br w:type="page"/></w:r>')+para('<w:pPr><w:jc w:val="center"/></w:pPr>'+run('Third ')+bold),settings(15));
+    const doc=parse(await Converter.convert(file,{sharedStyles:true})),proto=all(doc,'proto')[0];
+    const body=all(doc,'draw').filter(d=>d.textContent.trim());
+    eq(new Set(body.map(d=>child(d,'font').getAttribute('use'))).size,1);
+    eq([...proto.children].every(p=>/^(?:font|para)_[A-Za-z]+(?:_\d+)?$/.test(p.getAttribute('id'))),true);
+    eq(/line-height/.test(all(doc,'exData').map(e=>e.innerHTML).join('')),false);
+    eq(all(parse(await Converter.convert(file)),'proto').length,0);
+    report('Shared styles define each font and paragraph format once');
+  }
+  {
+    // The checker rejects values that Adobe would ignore or misread.
+    const sample=await Converter.convert(await make('checker',para('<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="6000"/></w:tabs></w:pPr>'+run('Total')+'<w:r><w:tab/></w:r>'+run('5'))+
+      para(sdt('Agree','<w14:checkbox><w14:checked w14:val="1"/></w14:checkbox>',run('☒')))+'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>'+para(run('A'))+'</w:tc><w:tc>'+para(run('B'))+'</w:tc></w:tr></w:tbl>',settings(15)));
+    eq(app.Validation.xfa(sample.xml).findings,[]);
+    const found=(from,to)=>{const xml=sample.xml.replace(from,to);if(xml===sample.xml)throw Error('Nothing replaced: '+from);return [...new Set(app.Validation.xfa(xml).findings.map(f=>f.code))];};
+    eq(found(/tabStops="[^"]*"/,'tabStops="banana 12"'),['TAB_STOPS']);
+    eq(found('shape="square"','shape="hexagon"'),['ENUM']);
+    eq(found('multiLine="1"','multiLine="yes"'),['ENUM']);
+    eq(found('widows="2"','widows="abc"'),['INTEGER']);
+    eq(found('<occur min="1" max="-1"/>','<occur min="5" max="2"/>'),['OCCUR']);
+    eq(found(/<contentArea[^>]*\/>/,''),['CONTENT_AREA']);
+    eq(found(/ colSpan="1"/,' colSpan="2"'),['TABLE_SPANS']);
+    eq(found(/w="100pt" colSpan="1"/,'w="99pt" colSpan="1"'),['CELL_WIDTH']);
+    eq(found('layout="table"','layout="tb"').includes('ROW_PARENT'),true);
+    eq(found(/locale="[^"]*"/,'locale="English"'),['LOCALE']);
+    eq(found('style="line-height:','style="text-align:banana;line-height:'),['RICH_CSS_VALUE']);
+    report('The structure check rejects invalid values, spans, widths and occurrence limits');
+  }
+  {
+    // A part larger than the ZIP directory says is not unpacked. Browser errors get a readable text.
+    const file=await make('understated',para(run('word '.repeat(60000)))),bytes=new Uint8Array(await file.arrayBuffer()),view=new DataView(bytes.buffer);
+    for(let p=0;p<bytes.length-46;p++)if(view.getUint32(p,true)===0x02014b50&&new TextDecoder().decode(bytes.subarray(p+46,p+46+view.getUint16(p+28,true)))==='word/document.xml')view.setUint32(p+24,1000,true);
+    const failure=async f=>{try{await Converter.convert(f);}catch(e){return e.message;}return null;};
+    eq((await failure(new app.File([bytes],'understated.docx'))).startsWith('A part of this DOCX is larger than the file declares'),true);
+    eq(XDP.explain(new RangeError('Maximum call stack size exceeded')).message.startsWith('This document is nested too deeply'),true);
+    eq(XDP.explain(new Error('Choose a .docx file.')).message,'Choose a .docx file.');
+    report('Understated ZIP sizes and browser errors give a clear message');
+  }
+  {
+    // The page: state of the checks, keyboard focus, and names saved from another document.
+    const {Workbench,document:page}=app,$=id=>page.getElementById(id);
+    const plain=await make('plain',para(run('Only text')),settings(15)),note=await make('note',para('<w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>'+'marked words '.repeat(30)+'</w:t></w:r>'),settings(15));
+    await Workbench.loadFile(plain);await Workbench.build();
+    eq($('checksState').textContent,'Complete');eq(page.activeElement.id,'downloadXdp');
+    const names=app.Maintain.profile(Workbench.state.output.flow,Workbench.state.model);
+    const text=Workbench.state.output.flow.objects[0];Workbench.state.selectedKey=text.key;$('objectInspector').hidden=false;
+    $('objectNameInput').value='txtIntro';$('detailsPanel').open=$('objectsPanel').open=true;$('applyObjectName').focus();
+    await Workbench.renameObject();
+    eq(Workbench.state.output.flow.objects[0].name,'txtIntro');eq(page.activeElement.id,'objectNameInput');
+    await Workbench.loadFile(note);await Workbench.build();
+    eq($('checksState').textContent,'Complete, layout differs');
+    eq(Workbench.state.model.warnings.get('FLOW_RUN_SHADING').level,'layout');
+    const asked=[],original=app.confirm;app.confirm=question=>{asked.push(question);return false;};
+    try{await Workbench.importNames(new app.File([JSON.stringify(names)],'plain.names.json'));}finally{app.confirm=original;}
+    eq([asked.length,asked[0].includes('plain.docx'),Workbench.state.nameProfile],[1,true,null]);
+    report('The page reports layout differences, keeps keyboard focus and asks before using names of another document');
   }
   {
     const tc=(merge,t,align='')=>`<w:tc><w:tcPr>${merge?`<w:vMerge w:val="${merge}"/>`:''}${align?`<w:vAlign w:val="${align}"/>`:''}</w:tcPr>${para(t?run(t):'')}</w:tc>`;

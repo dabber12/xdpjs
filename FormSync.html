@@ -68,6 +68,12 @@ input[type=text],input[type=search],input:not([type]){width:100%;border:1px soli
       <label class="draft-option structure-option"><input type="checkbox" id="inlineFields" checked>
         <span><strong>Keep sentences with controls together</strong><small>A control inside a wrapped sentence becomes a field merged into that sentence. Clear this if users must type into it on screen: each control then gets its own line.</small></span>
       </label>
+      <label class="draft-option structure-option"><input type="checkbox" id="sharedStyles">
+        <span><strong>Share fonts and paragraph settings</strong><small>Each Word style becomes one definition in the XML source. Edit it there once to change every text of that style. Test the result in Designer first.</small></span>
+      </label>
+      <label class="draft-option structure-option"><input type="checkbox" id="automaticLists">
+        <span><strong>Number simple lists automatically</strong><small>New items then renumber by themselves. The number position can differ from Word. Test the result in Designer first.</small></span>
+      </label>
       <section id="checksPanel" class="checks-panel" aria-labelledby="checksHeading" hidden>
         <div class="section-heading"><h2 id="checksHeading">Checks</h2><span id="checksState" class="tag"></span></div>
         <p id="checksSummary" class="muted"></p>
@@ -136,8 +142,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   'use strict';
   const VERSION = '9.3.0';
   // Editing defaults, not limits imposed by Adobe. Never cut a source paragraph.
-  const BLOCK_LIMITS=Object.freeze({paragraphs:5,characters:3000,runs:48});
-  const fitsBlock=(count,characters,runs,maximum)=>count<=maximum&&count<=BLOCK_LIMITS.paragraphs&&
+  const BLOCK_LIMITS=Object.freeze({paragraphs:5,listItems:15,characters:3000,runs:48});
+  // A list is edited as one text, so it may hold more items than a block holds paragraphs.
+  const fitsBlock=(count,characters,runs,maximum,list=false)=>count<=(list&&maximum>1?BLOCK_LIMITS.listItems:Math.min(maximum,BLOCK_LIMITS.paragraphs))&&
     characters<=BLOCK_LIMITS.characters&&runs<=BLOCK_LIMITS.runs;
   const LIMITS = Object.freeze({file: 40 * 1024 * 1024, expanded: 160 * 1024 * 1024,
     part: 32 * 1024 * 1024, entries: 3000, pages: 200, pixels: 40000000, draws: 180000});
@@ -209,6 +216,29 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (![...names].some(n=>/^word\/[^/]+\.xml$/.test(n)) || !names.has('[Content_Types].xml')) throw new Error('The package is not a Word DOCX document.');
     return {entries: count, expandedBytes: expanded};
   }
+  // The ZIP directory can understate a size. Stop as soon as a part exceeds what it declared.
+  function unzip(file,text=false){
+    const limit=Math.min(LIMITS.part,file._data?.uncompressedSize??LIMITS.part);
+    return new Promise((resolve,reject)=>{
+      const parts=[];let size=0;const stream=file.internalStream('uint8array');
+      stream.on('data',chunk=>{
+        size+=chunk.length;
+        if(size>limit){stream.pause();reject(new Error('A part of this DOCX is larger than the file declares. It is damaged or unsafe, so it was not opened.'));return;}
+        parts.push(chunk);
+      }).on('error',reject).on('end',()=>{
+        const all=new Uint8Array(size);let at=0;for(const p of parts){all.set(p,at);at+=p.length;}
+        resolve(text?new TextDecoder().decode(all):all);
+      }).resume();
+    });
+  }
+  // Browser and library errors name no cause that a user can act on.
+  function explain(error){
+    const raw=String(error?.message||error);
+    const text=/call stack|too much recursion/i.test(raw)?'This document is nested too deeply to convert. Simplify nested tables or controls in Word.':
+      /invalid (?:string|array) length|allocation failed|out of memory/i.test(raw)?'This document is too large for the browser. Split it, or reduce its pictures.':
+      /uncompressed data size mismatch|corrupted zip|invalid (?:stored block|distance|code lengths|block type)|unexpected end of (?:data|file)/i.test(raw)?'This DOCX file is damaged. Open it in Word and save it again.':null;
+    return text?Object.assign(new Error(text),{cause:error,evidence:error?.evidence}):error;
+  }
   // Portable SHA-256 for file/about:blank contexts without WebCrypto. Not used for signatures.
   async function sha256(bytes) {
     const raw=bytes instanceof Blob?await bytes.arrayBuffer():typeof bytes==='string'?new TextEncoder().encode(bytes):bytes;
@@ -244,7 +274,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
   // Scripting-style path of a generated container (pageSet/pageArea are not named levels).
   const somPath = el => {const parts=[];for(let n=el;n&&n.nodeType===1;n=n.parentElement)if(['subform','draw','field'].includes(n.localName)&&n.getAttribute('name'))parts.unshift(n.getAttribute('name'));return parts.join('.');};
-  root.XDP = {VERSION, LIMITS, BLOCK_LIMITS, fitsBlock, NS, somPath, canonicalNS, canonicalName, matches, round, esc, pt, child, children, descendants, attr, val, on, num, xml, tick,
+  root.XDP = {VERSION, LIMITS, BLOCK_LIMITS, fitsBlock, unzip, explain, NS, somPath, canonicalNS, canonicalName, matches, round, esc, pt, child, children, descendants, attr, val, on, num, xml, tick,
     zipPreflight, sha256, numberLabel, cssColor};
   if (typeof module !== 'undefined' && module.exports) module.exports = root.XDP;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -865,7 +895,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      if(!formats.has(format))model.issue('NUMBER_FORMAT','Unsupported ancestor numbering format: '+format+'.','blocker',numId+':'+n);
      return format==='none'?'':X.numberLabel(state[n]??level.start,format);
    });
-   return {text,def:definition};
+   return {text,def:definition,label:{list,level:index,format:definition.format,simple:definition.text==='%'+(index+1)+'.',value:state[index]}};
  }
  root.Numbering={read,styleLevel,next};
 })(window);
@@ -957,7 +987,25 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     return allMapped&&text?{text:unicode,keepFont:false}:{text:legacy,keepFont:true};
   }
 
-  const COSMETIC = /^(PROPERTY_|UNDERLINE_STYLE|TEXT_ALIGNMENT|SHADING_PATTERN|SEGMENTED_CELL_BORDER|PAGE_VERTICAL_ALIGN|NEGATIVE_MARGINS|MIRROR_INDENTS|LOCALE_UNMAPPED|LINE_UNIT_PARAGRAPH_SPACING|LINE_NUMBERS|FLOW_UNDERLINE_COLOR|FLOW_TAB_LEADERS|FLOW_TAB_ALIGNMENT|FLOW_IMAGE_WIDTH|FLOW_LIST_MARKER_ALIGN|FLOATING_TABLE|EMBEDDED_FONTS|DRAWING_EFFECTS|DOCUMENT_GRID|DISTRIBUTED_ALIGNMENT|DIAGONAL_CELL_BORDER|CONDITIONAL_TABLE_GEOMETRY|CONDITIONAL_ROW_GEOMETRY|ROW_TABLE_EXCEPTION_GEOMETRY|CELL_VERTICAL_ALIGN_VALUE|CELL_TEXT_DIRECTION|CELL_FIT_TEXT|BORDER_STYLE|BORDER_EFFECT|CELL_SPACING|CELL_MARGIN_UNIT|AUTO_SPACING|CHARACTER_INDENT|NUMBER_FORMAT|INVALID_TEXT_SCALE|FLOW_MIXED_DOUBLE_STRIKE|AMBIGUOUS_THEME_TRANSFORM|MISSING_STYLE|LINE_BREAK_CLEAR|WORD_UNDERLINE_PREVIEW|FLOW_CELL_NOWRAP|FLOW_SPLIT_PAGE_COUNTER)/;
+  // How much an issue matters. Everything not listed keeps the severity of its call: a blocker
+  // stops strict export, a warning asks for review. Names ending in _ are families.
+  const ISSUE_LEVELS=(()=>{const map=new Map(),put=(level,names)=>{for(const n of names.trim().split(/\s+/))map.set(n,level);};
+    // The text is complete, but the form looks different from Word here.
+    put('layout',`PROPERTY_ AMBIGUOUS_THEME_TRANSFORM BORDER_EFFECT BORDER_STYLE CELL_FIT_TEXT CELL_MARGIN_UNIT CELL_ROTATED_HEIGHT CELL_SPACING
+      CELL_TEXT_DIRECTION CELL_VERTICAL_ALIGN_VALUE CHARACTER_INDENT COLUMNS CONDITIONAL_ROW_GEOMETRY CONDITIONAL_TABLE_GEOMETRY DIAGONAL_CELL_BORDER
+      DISTRIBUTED_ALIGNMENT DOCUMENT_GRID DRAWING_EFFECTS EMBEDDED_FONTS EXACT_ROW_HEIGHT FLOATING_PAGE_POSITION FLOATING_TABLE FLOAT_WRAP
+      FLOW_CELL_VERTICAL_ALIGN FLOW_DOUBLE_BORDER FLOW_IMAGE_WIDTH FLOW_MIXED_DOUBLE_STRIKE FLOW_MIXED_INLINE_IMAGE FLOW_NATIVE_LISTS FLOW_RUN_SHADING
+      FLOW_SPLIT_PAGE_COUNTER FLOW_TAB_ALIGNMENT FLOW_TAB_LEADERS FLOW_UNDERLINE_COLOR INLINE_CONTROL INVALID_TEXT_SCALE LINE_BREAK_CLEAR LINE_NUMBERS
+      LINE_UNIT_PARAGRAPH_SPACING LOCALE_UNMAPPED MIRROR_INDENTS MISSING_STYLE NEGATIVE_MARGINS NOTES_AT_END NUMBER_FORMAT PAGE_VERTICAL_ALIGN
+      PARAGRAPH_BAR_BORDER ROW_TABLE_EXCEPTION_GEOMETRY SEGMENTED_CELL_BORDER SHADING_PATTERN SHAPE_GEOMETRY TEXTBOX_FLOWED TEXT_ALIGNMENT
+      UNDERLINE_STYLE UNSUPPORTED_ARTWORK`);
+    // Background information. It stays in the list and raises no banner.
+    put('note',`AT_LEAST_PREVIEW AUTO_HYPHENATION CACHED_FIELDS CHARACTER_SCALE_PREVIEW COMMENTS_OMITTED COMPAT_ ENGINE_PARITY FINAL_VIEW FLOATING_HEADER_PICTURE
+      FLOW_AUTOFIT_TABLE FLOW_HEADER_REPEAT FLOW_LEADER_METRICS FLOW_LIVE_COUNTERS FLOW_STATIC_LIST_NUMBERING FLOW_TABLE_WIDTH_RECONCILED
+      LIST_SUFFIX_PREVIEW LOCALE_FALLBACK MAPPED_CONTROL MC_BRANCH_SELECTED MC_IGNORED_EXTENSION PAGE_BORDER SMALL_CAPS SUPERSCRIPT_METRICS
+      THEME_CACHE_DISAGREEMENT WEB_HIDDEN_PRINT_VIEW WORD_UNDERLINE_PREVIEW XML_UNKNOWN_NAMESPACE`);
+    return map;})();
+  const issueLevel=code=>ISSUE_LEVELS.get(code)||ISSUE_LEVELS.get(/^(?:PROPERTY|COMPAT)_/.exec(code)?.[0])||null;
   const CC2=n=>n?Array.from(n.children||[]):[],ON2=v=>['1','true','on'].includes(v);
   class DocxModel {
     constructor(zip, name, bytes, packageInfo) {
@@ -972,12 +1020,13 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     issue(code, message, severity = 'warning', location = '') {
       // v8.6: formatting that is approximated (the text itself is fully converted)
       // is reported as a warning; blockers are reserved for content that would be lost.
-      if (severity === 'blocker' && COSMETIC.test(code)) severity = 'warning';
+      const known = issueLevel(code);
+      if (known === 'layout') severity = 'warning';
       let item = this.warnings.get(code);
-      if (!item) { item = {code, severity, message, occurrences: 0, locations: []}; this.warnings.set(code, item); }
+      if (!item) { item = {code, severity, level: severity === 'blocker' ? severity : known || severity, message, occurrences: 0, locations: []}; this.warnings.set(code, item); }
       item.occurrences++;
       if (location && item.locations.length < 8 && !item.locations.includes(location)) item.locations.push(location);
-      if (severity === 'blocker') item.severity = severity;
+      if (severity === 'blocker') item.severity = item.level = severity;
     }
     // Paths are source XML addresses, never browser coordinates or preview page indexes.
     indexPart(doc,part) {
@@ -1119,7 +1168,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     async locateParts() {
       this.partNames=new Map();
       const targets=async(path,base)=>{
-        const text=await this.zip.file(path)?.async('string');if(!text||text.length>4e6)return [];
+        const file=this.zip.file(path),text=file&&await X.unzip(file,true);if(!text||text.length>4e6)return [];
         return CC(X.xml(text,path).documentElement).filter(r=>A(r,'TargetMode')!=='External').map(r=>({type:(A(r,'Type')||'').split('/').pop(),path:new URL(A(r,'Target','')||'','x:/'+base).pathname.slice(1)}));
       };
       const main=(await targets('_rels/.rels','')).find(r=>r.type==='officeDocument')?.path;
@@ -1148,7 +1197,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if (this.parts.has(path)) return this.parts.get(path);
       const f = this.zip.file(this.partNames?.get(path)||path);
       if (!f) { if (required) throw new Error('Missing DOCX part: ' + path); return null; }
-      const str = await f.async('string');
+      const str = await X.unzip(f, true);
       if (str.length * 2 > X.LIMITS.part * 2) throw new Error('XML part is too large: ' + path);
       const doc = X.xml(str, path);this.rawParts.set(path,str);
       if(/<w:(?:del|moveFrom)\b/.test(str))this.joinDeletedParagraphs(doc);Compatibility.preprocess(doc,this,path); this.parts.set(path, doc); this.indexPart(doc,path); return doc;
@@ -1177,7 +1226,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if (this.assets.has(rel.path)) return this.assets.get(rel.path);
       const f = this.zip.file(rel.path);
       if (!f) { this.issue('MISSING_IMAGE', 'An embedded image is missing.', 'blocker', rel.path); return null; }
-      const bytes = await f.async('uint8array');
+      const bytes = await X.unzip(f);
       if (bytes.byteLength > X.LIMITS.part) throw new Error('Image exceeds the size limit.');
       let mime = null;
       if (bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71) mime = 'image/png';
@@ -1560,7 +1609,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if (props.contextualSpacing) p.dataset.contextual='1';
       const hiddenItem=p._markHidden&&D(node,'r').every(r=>this.runCSS([...paraRuns,...this.styleProperties(V(C(r,'rPr'),'rStyle'),'rPr').map(node=>({node,isStyle:true})),...[C(r,'rPr')].filter(Boolean).map(node=>({node}))],id)._flow?.hidden);
       if (def&&!hiddenItem) {
-        const {text, def:d} = this.nextNumber(props.numId,props.level || 0), marker = el('span','list-marker');
+        const {text, def:d, label} = this.nextNumber(props.numId,props.level || 0), marker = el('span','list-marker');marker._label=label||null;
         marker.dataset.role='list-marker'; marker.dataset.source=id; marker.textContent=text;
         const hanging = props.indent < 0 ? -props.indent : 18;
         styleAssign(marker,{position:'absolute',display:'inline-block',left:-hanging+'pt',top:'0',width:Math.max(1,hanging-3)+'pt',textIndent:'0',whiteSpace:'pre',textAlign:d.align === 'right' ? 'right' : 'left'});
@@ -1995,7 +2044,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
           }
           if(ON(C(cellPr,'noWrap'))){td.dataset.noWrap='1';if(table.style.tableLayout==='auto')td.style.whiteSpace='nowrap';}
           // noWrap affects the AutoFit width algorithm, not fixed-layout line breaking.
-          if(C(cellPr,'textDirection')&&!['lrTb','lr',null].includes(V(cellPr,'textDirection')))this.issue('CELL_TEXT_DIRECTION','Vertical/rotated cell text is not implemented.','blocker',id);
+          const direction=V(cellPr,'textDirection');td._rotation={btLr:90,tbRl:270,tbRlV:270}[direction]||0;
+          if(direction&&!td._rotation&&!['lrTb','lr','lrTbV'].includes(direction))this.issue('CELL_TEXT_DIRECTION','This text direction of a table cell is not supported. The text is written horizontally.','blocker',id);
           if(ON(C(cellPr,'tcFitText')))this.issue('CELL_FIT_TEXT','Word fit-text cells are not implemented.','blocker',id);
           const context={p:[F.mergeProperties([...base('pPr'),...conditional.map(c=>C(c,'pPr'))])].filter(Boolean),r:[F.mergeProperties([...base('rPr'),...conditional.map(c=>C(c,'rPr'))])].filter(Boolean)};
           // cnfStyle is cached style-provenance metadata, not an additional toggle layer.
@@ -2267,6 +2317,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    if((parent?.kind==='pictureLine'||parent?.role==='picture-row')&&topic)return name(topic);
    if(/^(?:title|subtitle)$/i.test(info.styleName||info.paragraphStyle||''))return name(/subtitle/i.test(info.styleName||info.paragraphStyle)?'DocumentSubtitle':'DocumentTitle');
    if(n.role==='caption')return name((topic||section||(parent?.purpose==='captioned-table'?'Table':'Figure'))+'Caption');
+   if(n.role==='list-item'&&n.paragraphs?.length>1)return name((section||topic).replace(/List$/,'')+(n.numbering?.format==='bullet'?'BulletList':'NumberedList'));
    if(n.role==='list-item')return name(topic||(section||'List')+'Item');
    if(parent?.purpose==='notes')return name((parent.role==='endnotes'?'Endnote':'Footnote')+(topic||'Text'));
    if(parent?.purpose==='header'||parent?.purpose==='footer'){
@@ -2318,7 +2369,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    if(n.gridGap)return 'cellSpacer'+(n.columnIndex+1);
    if(n.mergePlaceholder)return 'cell'+(openingStem(n.mergedText,4)||columns[n.columnIndex]||'Column'+(n.columnIndex+1))+'Merged';
    if(n.kind==='cell'&&n.children?.[0]?.nestedRows)return 'cellMergedRows';
-   return 'cell'+(columns[n.columnIndex]||own(n)||'Column'+(n.columnIndex+1));
+   return 'cell'+(columns[n.columnIndex]||own(n)||(n.turn?own(n.children[0]):'')||'Column'+(n.columnIndex+1));
  }
  // Keep display names independent of data paths, Word source keys and XML ids.
  // Strip an existing type prefix only at a word boundary, e.g. fldFullName.
@@ -2566,6 +2617,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
  function validateProfile(p){
    if(!p||p.format!=='docx-xdp-naming-profile'||p.version!==1||!p.names||typeof p.names!=='object'||Array.isArray(p.names))throw new Error('This is not a supported naming profile.');
    if(p.sourceFingerprints!==undefined&&(!p.sourceFingerprints||typeof p.sourceFingerprints!=='object'||Array.isArray(p.sourceFingerprints)||Object.keys(p.sourceFingerprints).length>200000||!Object.entries(p.sourceFingerprints).every(([k,v])=>k.length<=4000&&typeof v==='string'&&/^[a-f0-9]{16}$/.test(v))))throw new Error('Naming profile contains invalid source fingerprints.');
+   if(p.sourceName!==undefined&&(typeof p.sourceName!=='string'||p.sourceName.length>1000))throw new Error('Naming profile has an invalid document name.');
    const names=new Set();if(Object.keys(p.names).length>200000)throw new Error('Naming profile exceeds the object limit.');
    for(const [key,name] of Object.entries(p.names)){
      if(key.length>4000||!validName(name))throw new Error('Naming profile contains an invalid name or source key.');
@@ -2619,11 +2671,16 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
   return {status:configured?'explicit-dynamic-profile':'missing-or-different-profile',dynamicRenderRequired:v.dynamic==='required',dynamicRenderFormatHint:hintOK[0],designerDynamicPreviewHint:hintOK[1],clientRenderingRequested:v.policy==='client',xfa33PDFTarget:v.version==='1.7'&&v.extension==='8',adobeRenderingVerified:false};
  }
  function owned(t){for(const extras of [...t.getElementsByTagNameNS(T,'extras')])for(const text of direct(extras,T,'text'))if(text.getAttribute('name')==='conversionInfo'){try{const m=JSON.parse(text.textContent);if(m.application==='DOCX XDP Local'&&m.mode==='native-flow')return true;}catch(_){}}return false;}
+ // A data description holds element names only, next to an empty data element that some viewers
+ // need. Datasets with real data are never touched.
+ const describes=n=>n.namespaceURI==='http://www.xfa.org/schema/xfa-data/1.0/'&&n.localName==='datasets'&&n.children.length>0&&
+   [...n.children].every(c=>!c.textContent.trim()&&(c.namespaceURI==='http://ns.adobe.com/data-description/'&&c.localName==='dataDescription'||
+     c.namespaceURI===n.namespaceURI&&c.localName==='data'&&!c.children.length));
  function check(xml,{allowProbe=false}={}){
   const d=parse(xml),e=d.documentElement,ts=direct(e,T,'template');
   if(e.namespaceURI!==E||e.localName!=='xdp'||ts.length!==1)throw new Error('Expected one XFA 3.3 template in an XDP envelope.');
   // Avoid rewriting Designer round trips, signed files, datasets, or embedded PDFs.
-  if([...e.children].some(n=>!(n===ts[0]||n.namespaceURI===C&&n.localName==='config')))throw new Error('Preview-copy updates accept only template/config packets, not signed files, embedded PDFs or other packets.');
+  if([...e.children].some(n=>!(n===ts[0]||describes(n)||n.namespaceURI===C&&n.localName==='config')))throw new Error('Preview-copy updates accept only template, config and data description packets, not signed files, embedded PDFs or other packets.');
   if(d.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#','Signature').length)throw new Error('Signed XDPs cannot be modified.');
   if(!owned(ts[0])&&!(allowProbe&&ts[0].firstElementChild?.getAttribute('name')==='TextDiagnostic'))throw new Error('This update is restricted to this tool\'s native-flow exports. Regenerate other files rather than guessing their intended settings.');
   const cs=direct(e,C,'config');if(cs.length>1)throw new Error('Duplicate configuration packets need manual review.');
@@ -2673,7 +2730,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       if(n.nodeType===3||n.nodeType===4){add('text',n.data);return;}
       if(n.nodeType!==1)return;
       if(n.namespaceURI!==H){issues.push('WRONG_RICH_NAMESPACE');return;}
-      if(!['body','span','p','br','b','i','strong','em','sup','sub','a'].includes(n.localName))issues.push('UNASSESSED_RICH_ELEMENT');
+      if(!['body','span','p','ol','ul','li','br','b','i','strong','em','sup','sub','a'].includes(n.localName))issues.push('UNASSESSED_RICH_ELEMENT');
       if(n.localName==='br'){add('line');return;}
       if(n.hasAttributeNS(D,'embed')){add('field',n.getAttributeNS(D,'embed'));return;}
       const tab=/(?:^|;)\s*xfa-tab-count\s*:\s*(\d+)\s*(?:;|$)/.exec(n.getAttribute('style')||'');
@@ -2688,7 +2745,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
     // empty text node. Ignore only that zero-length payload on both sides;
     // whitespace, tabs, line breaks and live fields remain significant.
     const items=[];const add=(kind,value='')=>{if(kind==='text'&&value==='')return;if(kind==='text'&&items.at(-1)?.kind==='text')items.at(-1).value+=value;else items.push({kind,value});};
-    for(const t of rec.tokens||[]){if(t.type==='text')add('text',t.text);else if(t.type==='field')add('field','#'+(t.helper?.fieldId||''));else if(t.type==='tab')add('tab');else if(t.type==='line')add('line');else throw new Error('Unrecognized token at the text serialization boundary.');}
+    for(const t of rec.tokens||[]){if(rec.nativeList&&t.listLabel)continue;if(t.type==='text')add('text',t.text);else if(t.type==='field')add('field','#'+(t.helper?.fieldId||''));else if(t.type==='tab')add('tab');else if(t.type==='line')add('line');else throw new Error('Unrecognized token at the text serialization boundary.');}
     if(!items.length)add('line'); // A genuinely empty paragraph uses one br placeholder.
     return items;
   }
@@ -2771,7 +2828,12 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       }else if(rich&&!plain){
         const actual=sequence(body);actualChars+=chars(actual.staticText);
         valid=valid&&rich.getAttribute('contentType')==='text/html'&&body?.namespaceURI===H&&body?.localName==='body'&&!actual.issues.length&&JSON.stringify(want)===JSON.stringify(actual.items);
-        if(!rec.paragraphs)valid=valid&&local(body,'p',H).length===1;
+        if(rec.nativeList){
+          // The renderer writes the labels of a real list. Every item keeps its own text.
+          const list=body?.firstElementChild,items=local(list,'li',H),want=rec.paragraphs||[rec];
+          valid=valid&&body.childNodes.length===1&&list.localName===rec.nativeList.tag&&list.childNodes.length===items.length&&items.length===want.length&&
+            items.every((item,j)=>JSON.stringify(sequence(item).items)===JSON.stringify(expected({...want[j],nativeList:rec.nativeList})));
+        }else if(!rec.paragraphs)valid=valid&&local(body,'p',H).length===1;
         else {
           // Comparing only concatenated text would miss a lost or moved paragraph boundary.
           const ps=local(body,'p',H);
@@ -2889,7 +2951,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
         const rich=children(value,'exData')[0],plain=children(value,'text')[0];if(!rich&&!plain)continue;
         r.counts.textDraws++;r.counts[rich?'richTextDraws':'plainTextDraws']++;
         const body=!parents.some(p=>p.namespaceURI===T&&p.localName==='pageArea');
-        if(body){r.counts.bodyTextDraws++;if(['x','y','h','maxH'].some(a=>n.hasAttribute(a))){r.counts.fixedBodyTextDraws++;
+        if(body){r.counts.bodyTextDraws++;if((n.hasAttribute('rotate')?['h','maxH']:['x','y','h','maxH']).some(a=>n.hasAttribute(a))){r.counts.fixedBodyTextDraws++;
           if(requireFlow)add('FLOW_FIXED_TEXT','project-contract','Body text uses positions or fixed/capped heights instead of the requested growable paragraph flow.',n,ref.growth);}}
         const text=rich||plain;
         r.counts.embeddedCharacters+=Array.from(text.textContent).length;
@@ -2951,11 +3013,19 @@ const spec={
  text:[],exData:[],image:[],rectangle:['edge','corner','fill'],line:['edge'],arc:['edge','fill'],occur:[],breakBefore:[],breakAfter:[],overflow:[],event:['script'],script:[]
 };
 const attributeSpec={caption:'placement reserve',hyphenation:'hyphenate wordCharacterCount remainCharacterCount pushCharacterCount excludeInitialCap excludeAllCaps',
- template:'',subform:'name id layout locale w h x y minH maxH colSpan columnWidths hAlign anchorType use',pageSet:'relation',pageArea:'name id oddOrEven pagePosition',medium:'short long orientation',contentArea:'name x y w h',proto:'',draw:'name id w h minH maxH x y locale hAlign colSpan use',field:'name id presence access w h minH x y colSpan locale',format:'',picture:'',assist:'role',toolTip:'',speak:'',bind:'match ref',items:'save',checkButton:'shape mark size',choiceList:'open textEntry',dateTimeEdit:'',date:'',extras:'',keep:'intact next previous',margin:'leftInset rightInset topInset bottomInset',para:'id use hAlign vAlign marginLeft marginRight textIndent spaceAbove spaceBelow widows orphans tabDefault tabStops lineHeight',font:'id use typeface size weight posture kerningMode fontHorizontalScale letterSpacing underline underlinePeriod lineThrough baselineShift',fill:'',solid:'',color:'value',border:'hand break presence',edge:'presence thickness stroke',corner:'presence thickness stroke radius join',value:'',ui:'',textEdit:'multiLine allowRichText',text:'name maxChars',exData:'contentType maxLength transferEncoding',image:'contentType transferEncoding aspect',rectangle:'',arc:'',line:'slope',occur:'initial min max',breakBefore:'targetType target startNew',breakAfter:'targetType target startNew',overflow:'target leader trailer',event:'activity ref',script:'contentType runAt'};
-const enums={placement:['left','right'],layout:['tb','table','row','position','lr-tb','rl-tb'],hAlign:['left','center','right','justify','justifyAll'],vAlign:['top','middle','bottom'],orientation:['portrait','landscape'],oddOrEven:['any','odd','even'],pagePosition:['any','first','rest','last','only'],kerningMode:['none','pair'],weight:['normal','bold'],posture:['normal','italic'],underlinePeriod:['all','word'],intact:['none','contentArea','pageArea'],next:['none','contentArea','pageArea'],previous:['none','contentArea','pageArea'],relation:['orderedOccurrence','simplexPaginated','duplexPaginated'],underline:['0','1','2'],lineThrough:['0','1','2'],stroke:['solid','dashDot','dashDotDot','dashed','dotted','embossed','etched','lowered','raised']};
+ template:'',subform:'name id layout locale w h x y minH maxH colSpan columnWidths hAlign anchorType use',pageSet:'relation',pageArea:'name id oddOrEven pagePosition',medium:'short long orientation',contentArea:'name x y w h',proto:'',draw:'name id w h minH maxH x y rotate locale hAlign colSpan use',field:'name id presence access w h minH x y colSpan locale',format:'',picture:'',assist:'role',toolTip:'',speak:'',bind:'match ref',items:'save',checkButton:'shape mark size',choiceList:'open textEntry',dateTimeEdit:'',date:'',extras:'',keep:'intact next previous',margin:'leftInset rightInset topInset bottomInset',para:'id use hAlign vAlign marginLeft marginRight textIndent spaceAbove spaceBelow widows orphans tabDefault tabStops lineHeight',font:'id use typeface size weight posture kerningMode fontHorizontalScale letterSpacing underline underlinePeriod lineThrough baselineShift',fill:'',solid:'',color:'value',border:'hand break presence',edge:'presence thickness stroke',corner:'presence thickness stroke radius join',value:'',ui:'',textEdit:'multiLine allowRichText',text:'name maxChars',exData:'contentType maxLength transferEncoding',image:'contentType transferEncoding aspect',rectangle:'',arc:'',line:'slope',occur:'initial min max',breakBefore:'targetType target startNew',breakAfter:'targetType target startNew',overflow:'target leader trailer',event:'activity ref',script:'contentType runAt'};
+const flag=['0','1'],enums={activity:['ready'],aspect:['none'],shape:['square','round'],mark:['default','check','circle','cross','diamond','square','star'],open:['userControl','onEntry','always','multiSelect'],
+ access:['open','readOnly','protected','nonInteractive'],presence:['visible','hidden','invisible','inactive'],match:['none','dataRef','once','global'],targetType:['auto','contentArea','pageArea'],anchorType:['topLeft','topCenter','topRight','middleLeft','middleCenter','middleRight','bottomLeft','bottomCenter','bottomRight'],
+ transferEncoding:['none','base64'],startNew:flag,multiLine:flag,allowRichText:flag,textEntry:flag,save:flag,hyphenate:flag,slope:['/','\\'],join:['square','round'],hand:['even','left','right'],break:['close','open'],
+ placement:['left','right'],rotate:['0','90','180','270'],layout:['tb','table','row','position','lr-tb','rl-tb'],hAlign:['left','center','right','justify','justifyAll'],vAlign:['top','middle','bottom'],orientation:['portrait','landscape'],oddOrEven:['any','odd','even'],pagePosition:['any','first','rest','last','only'],kerningMode:['none','pair'],weight:['normal','bold'],posture:['normal','italic'],underlinePeriod:['all','word'],intact:['none','contentArea','pageArea'],next:['none','contentArea','pageArea'],previous:['none','contentArea','pageArea'],relation:['orderedOccurrence','simplexPaginated','duplexPaginated'],underline:['0','1','2'],lineThrough:['0','1','2'],stroke:['solid','dashDot','dashDotDot','dashed','dotted','embossed','etched','lowered','raised']};
 const measure=new Set('reserve w h x y minH maxH short long leftInset rightInset topInset bottomInset marginLeft marginRight textIndent spaceAbove spaceBelow tabDefault lineHeight size letterSpacing baselineShift thickness radius'.split(' '));
 const measurement=/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:pt|in|cm|mm|pc|mp)$/;
 const validMeasure=v=>measurement.test(v)&&Number.isFinite(parseFloat(v))&&Math.abs(parseFloat(v))<=1e9;
+// "left leader (rule) 4in right 6in": alignment, optional leader pattern, position.
+const tabStops=/^(?:(?:^|\s+)(?:left|right|center|decimal|before|after)(?:\s+leader \((?:space|rule|dots|use-content\("[^"]{1,8}"\))\))?\s+\d+(?:\.\d+)?(?:pt|in|cm|mm))+$/;
+const cssValues={'font-weight':/^(?:normal|bold)$/,'font-style':/^(?:normal|italic)$/,color:/^#[0-9a-f]{6}$/i,'text-align':/^(?:left|center|right|justify|justify-all)$/,'text-decoration':/^(?:none|(?:underline|double|word|line-through)(?: (?:underline|double|word|line-through))*)$/,
+ 'list-style-type':/^(?:disc|circle|square|decimal|(?:lower|upper)-(?:alpha|roman))$/,'kerning-mode':/^(?:none|pair)$/,'xfa-spacerun':/^yes$/,'xfa-tab-count':/^[1-9]\d{0,3}$/,'xfa-font-horizontal-scale':/^\d+(?:\.\d+)?%$/,'xfa-tab-stops':tabStops};
+for(const k of ['font-size','letter-spacing','vertical-align','line-height','margin-bottom'])cssValues[k]=measurement;
 const repeatable=new Set(['subform','draw','field','pageArea','contentArea','pageSet','event']);
 function xfa(xml){
  const findings=[],checks=[];let doc;const add=(code,message,node,severity='error')=>findings.push({code,message,path:node?path(node):null,severity});
@@ -2975,6 +3045,15 @@ function xfa(xml){
    if(measure.has(a.localName)&&!validMeasure(a.value))add('MEASURE','Invalid explicit physical measure '+a.localName+'='+a.value,n);
    if(['w','h','minH','maxH','short','long','size','thickness','radius','lineHeight','tabDefault'].includes(a.localName)&&parseFloat(a.value)<0)add('NEGATIVE_SIZE','Negative '+a.localName,n);
   }
+  for(const a of ['orphans','widows'])if(n.hasAttribute(a)&&!/^\d{1,3}$/.test(n.getAttribute(a)))add('INTEGER','Invalid '+a+'='+n.getAttribute(a),n);
+  if(n.hasAttribute('tabStops')&&!tabStops.test(n.getAttribute('tabStops')))add('TAB_STOPS','Invalid tab stops: '+n.getAttribute('tabStops'),n);
+  if(n.hasAttribute('locale')&&!/^[a-z]{2,3}(?:_[A-Z][a-z]{3})?(?:_[A-Z]{2})?$/.test(n.getAttribute('locale')))add('LOCALE','Invalid locale '+n.getAttribute('locale'),n);
+  if(n.localName==='occur'){
+   const value=(a,d)=>n.hasAttribute(a)?/^(?:-1|\d{1,6})$/.test(n.getAttribute(a))?Number(n.getAttribute(a)):NaN:d,min=value('min',1),max=value('max',min),initial=value('initial',min);
+   if(!(min>=0)||!(max===-1||max>=min)||!(initial>=min&&(max===-1||initial<=max)))add('OCCUR','The occurrence limits contradict each other.',n);
+  }
+  if(n.localName==='pageArea'&&![...n.children].some(c=>c.localName==='contentArea'))add('CONTENT_AREA','A master page needs a content area.',n);
+  if(n.localName==='subform'&&n.getAttribute('layout')==='row'&&(n.parentElement?.localName!=='subform'||n.parentElement.getAttribute('layout')!=='table'))add('ROW_PARENT','A row belongs directly inside a table.',n);
   const counts=new Map(),names=new Set();
   for(const c of n.children){
    const key=c.namespaceURI+'#'+c.localName;counts.set(key,(counts.get(key)||0)+1);
@@ -2993,28 +3072,33 @@ function xfa(xml){
   if(n.localName==='font'&&n.hasAttribute('fontHorizontalScale')&&(!/^\d+(?:\.\d+)?%$/.test(n.getAttribute('fontHorizontalScale'))||parseFloat(n.getAttribute('fontHorizontalScale'))<=0||parseFloat(n.getAttribute('fontHorizontalScale'))>1000))add('FONT_SCALE','Invalid emitted font scale.',n);
   if(n.hasAttribute('use')){const ref=n.getAttribute('use'),target=ids.get(ref.slice(1));if(!ref.startsWith('#')||!target||target.localName!==n.localName)add('PROTOTYPE','Missing, external, or wrong-type prototype.',n);else{let p=target,seen=new Set([n]);while(p?.hasAttribute('use')){if(seen.has(p)){add('PROTOTYPE_CYCLE','Prototype cycle.',n);break;}seen.add(p);p=ids.get(p.getAttribute('use').slice(1));}}}
   if(['draw','field','subform'].includes(n.localName)&&n.getAttribute('name')&&!Maintain.validName(n.getAttribute('name')))add('NAME','Unsafe or invalid object name.',n);
-  if(n.localName==='draw'&&(n.getElementsByTagNameNS(NS,'exData').length||n.getElementsByTagNameNS(NS,'text').length&&[...n.children].some(c=>c.localName==='value'&&[...c.children].some(v=>v.localName==='text')))&&['x','y','h','maxH'].some(a=>n.hasAttribute(a)))add('FIXED_TEXT','Flow contract forbids positioned or fixed-height paragraph text, whether plain or rich.',n);
+  if(n.localName==='draw'&&(n.getElementsByTagNameNS(NS,'exData').length||n.getElementsByTagNameNS(NS,'text').length&&[...n.children].some(c=>c.localName==='value'&&[...c.children].some(v=>v.localName==='text')))&&(n.hasAttribute('rotate')?['h','maxH']:['x','y','h','maxH']).some(a=>n.hasAttribute(a)))add('FIXED_TEXT','Flow contract forbids positioned or fixed-height paragraph text, whether plain or rich.',n);
   if(['draw','field'].includes(n.localName)&&[...n.children].filter(c=>c.localName==='value').length!==1)add('VALUE_COUNT','A supported draw/field needs one value.',n);
   if(['border','rectangle'].includes(n.localName)&&[...n.children].filter(c=>c.localName==='corner').length>4)add('CORNER_COUNT','More than four border corners.',n);
   if(n.localName==='border'&&[...n.children].filter(c=>c.localName==='edge').length>4)add('EDGE_COUNT','More than four border edges.',n);
   if(n.localName==='subform'&&n.getAttribute('layout')==='table'){
    const widths=(n.getAttribute('columnWidths')||'').split(/\s+/).filter(Boolean);if(!widths.length||widths.some(w=>!validMeasure(w)||!(parseFloat(w)>0)))add('COLUMNS','Table needs positive column widths.',n);
-   for(const row of [...n.children].filter(c=>c.localName==='subform'&&c.getAttribute('layout')==='row')){const occupied=[...row.children].filter(c=>['subform','draw','field'].includes(c.localName)).reduce((s,c)=>s+Number(c.getAttribute('colSpan')||1),0);if(occupied>widths.length)add('TABLE_SPANS','Row spans exceed the table grid.',row);}
+   for(const row of [...n.children].filter(c=>c.localName==='subform'&&c.getAttribute('layout')==='row')){const occupied=[...row.children].filter(c=>['subform','draw','field'].includes(c.localName)).reduce((s,c)=>s+Number(c.getAttribute('colSpan')||1),0);if(occupied!==widths.length)add('TABLE_SPANS','The cells of a row do not fill the table grid exactly.',row);
+    else{let at=0;for(const c of [...row.children].filter(c=>['subform','draw','field'].includes(c.localName))){const span=Number(c.getAttribute('colSpan')||1),grid=widths.slice(at,at+span).reduce((a,b)=>a+parseFloat(b),0);at+=span;if(c.hasAttribute('w')&&Math.abs(parseFloat(c.getAttribute('w'))-grid)>0.05)add('CELL_WIDTH','A cell is not as wide as its columns.',c);}}}
   }
   // Only Designer's table header-row leader is emitted: "RowName[0]" naming a row of the same table.
   if(n.localName==='overflow')for(const a of ['leader','trailer']){const ref=n.getAttribute(a);if(ref){const m=/^([A-Za-z_][A-Za-z0-9_]*)\[0\]$/.exec(ref),table=n.parentElement;if(!m||table?.getAttribute('layout')!=='table'||![...table.children].some(c=>c.localName==='subform'&&c.getAttribute('layout')==='row'&&c.getAttribute('name')===m[1]))add('LEADER_REFERENCE','A table '+a+' must name a row of the same table.',n);}}
   if(['breakBefore','breakAfter','overflow'].includes(n.localName)&&n.getAttribute('target')?.startsWith('#')&&!ids.has(n.getAttribute('target').slice(1)))add('TARGET_REFERENCE','Missing layout target.',n);
   if(n.localName==='image'&&(!['image/png','image/jpeg'].includes(n.getAttribute('contentType'))||!(/^[A-Za-z0-9+/=\s]+$/).test(n.textContent)))add('IMAGE_ENCODING','Image content must be embedded base64 PNG/JPEG.',n);
  }
- const cssNames=new Set('font-family font-size font-weight font-style color text-decoration letter-spacing vertical-align kerning-mode xfa-font-horizontal-scale xfa-tab-count xfa-spacerun line-height text-align xfa-tab-stops margin-bottom'.split(' '));
+ const cssNames=new Set('font-family font-size font-weight font-style color text-decoration letter-spacing vertical-align kerning-mode xfa-font-horizontal-scale xfa-tab-count xfa-spacerun line-height text-align xfa-tab-stops margin-bottom list-style-type'.split(' '));
  const byName=new Map();for(const n of elements)if(n.hasAttribute('name')){const name=n.getAttribute('name');if(!byName.has(name))byName.set(name,[]);byName.get(name).push(n);}
  for(const n of [...doc.getElementsByTagNameNS(H,'*')]){
   const dataNS='http://www.xfa.org/schema/xfa-data/1.0/',embed=n.getAttributeNS(dataNS,'embed');
   if(embed!==null){const target=embed.startsWith('#')?ids.get(embed.slice(1)):null;if(n.localName!=='span'||n.getAttributeNS(dataNS,'embedType')!=='uri'||!['raw','formatted'].includes(n.getAttributeNS(dataNS,'embedMode'))||target?.localName!=='field')add('EMBED_REFERENCE','An embedded value must reference a floating field by id.',n);}
-  if(n.localName==='body'&&(n.parentElement?.namespaceURI!==NS||n.parentElement?.localName!=='exData'||!n.children.length||[...n.children].some(c=>c.namespaceURI!==H||c.localName!=='p')))add('RICH_PARAGRAPH_COUNT','A rich-text body must contain one or more XHTML paragraphs.',n);
+  if(n.localName==='body'&&(n.parentElement?.namespaceURI!==NS||n.parentElement?.localName!=='exData'||!n.children.length||[...n.children].some(c=>c.namespaceURI!==H||!['p','ol','ul'].includes(c.localName))))add('RICH_PARAGRAPH_COUNT','A rich-text body must contain one or more XHTML paragraphs or lists.',n);
+  if(['ol','ul'].includes(n.localName)&&(!n.children.length||[...n.children].some(c=>c.localName!=='li'))||n.localName==='li'&&!['ol','ul'].includes(n.parentElement?.localName))add('RICH_LIST','A list contains list items only, and an item belongs to a list.',n);
   if(n.localName!=='body'&&n.localName==='p'&&n.parentElement?.localName!=='body')add('RICH_NESTING','Paragraphs cannot be nested inside inline text.',n);
   if(n.localName==='br'&&n.hasChildNodes())add('RICH_BREAK_CONTENT','A line break cannot contain text or elements.',n);
-if(n.localName==='a'&&!/^(https?:|mailto:|tel:|ftp:)/i.test(n.getAttribute('href')||''))add('RICH_LINK','Only web and e-mail links are emitted.',n);if(!['body','p','span','br','sup','sub','a'].includes(n.localName))add('RICH_ELEMENT','Unsupported rich-text element '+n.localName,n);for(const a of n.attributes){if(a.namespaceURI==='http://www.w3.org/2000/xmlns/'||a.namespaceURI===X.NS.xml)continue;if(a.namespaceURI==='http://www.xfa.org/schema/xfa-data/1.0/'&&['embed','embedType','embedMode'].includes(a.localName))continue;if(a.namespaceURI||a.localName!=='style'&&!(n.localName==='a'&&a.localName==='href'))add('RICH_ATTRIBUTE','Unsupported rich-text attribute '+a.name,n);}for(const part of (n.getAttribute('style')||'').split(';').filter(Boolean)){const name=part.split(':')[0].trim();if(!cssNames.has(name))add('RICH_CSS','Unsupported rich-text property '+name,n);}}
+if(n.localName==='a'&&!/^(https?:|mailto:|tel:|ftp:)/i.test(n.getAttribute('href')||''))add('RICH_LINK','Only web and e-mail links are emitted.',n);if(!['body','p','ol','ul','li','span','br','sup','sub','a'].includes(n.localName))add('RICH_ELEMENT','Unsupported rich-text element '+n.localName,n);for(const a of n.attributes){if(a.namespaceURI==='http://www.w3.org/2000/xmlns/'||a.namespaceURI===X.NS.xml)continue;if(a.namespaceURI==='http://www.xfa.org/schema/xfa-data/1.0/'&&['embed','embedType','embedMode'].includes(a.localName))continue;if(a.namespaceURI||a.localName!=='style'&&!(n.localName==='a'&&a.localName==='href'))add('RICH_ATTRIBUTE','Unsupported rich-text attribute '+a.name,n);}for(const part of (n.getAttribute('style')||'').split(';').filter(Boolean)){const name=part.split(':')[0].trim(),value=part.slice(part.indexOf(':')+1).trim();if(!cssNames.has(name))add('RICH_CSS','Unsupported rich-text property '+name,n);else if(cssValues[name]&&!cssValues[name].test(value))add('RICH_CSS_VALUE','Invalid value for '+name+': '+value,n);}}
+ const DD='http://ns.adobe.com/data-description/',described=doc.getElementsByTagNameNS(DD,'dataDescription')[0];
+ const known=new Set([...(described?.getElementsByTagName('*')||[])].map(e=>e.localName));
+ for(const b of elements)if(b.localName==='bind'&&b.getAttribute('match')==='dataRef'&&!known.has((b.getAttribute('ref')||'').replace(/^\$record\./,'').replace(/\[\*\]$/,'')))add('DATA_DESCRIPTION','A binding is missing from the data description.',b);
  checks.push({name:'XML parsed',status:'passed'},{name:'Emitted subset grammar, measures, values and references',status:findings.length?'failed':'passed'});
  return {status:findings.some(f=>f.severity==='error')?'failed':'passed',scope:'emitted-XFA-3.3-subset',completeXFASchema:false,checkedElements:elements.length,checks,findings};
 }
@@ -3023,7 +3107,7 @@ if(n.localName==='a'&&!/^(https?:|mailto:|tel:|ftp:)/i.test(n.getAttribute('href
 function inventory(model,xml){
  const W=X.NS.w,words=t=>(t.normalize('NFKC').toLowerCase().match(/\p{L}[\p{L}\p{M}]*|\p{N}+/gu)||[]),count=(map,list)=>{for(const w of list)map.set(w,(map.get(w)||0)+1);};
  const have=new Map(),doc=X.xml(xml,'Inventory');
- const joined=n=>[...n.childNodes].map(c=>c.nodeType===3?c.data:['p','br','sup','sub'].includes(c.localName)||/xfa-tab-count/.test(c.getAttribute?.('style')||'')?' '+joined(c)+' ':joined(c)).join('');
+ const joined=n=>[...n.childNodes].map(c=>c.nodeType===3?c.data:['p','li','br','sup','sub'].includes(c.localName)||/xfa-tab-count/.test(c.getAttribute?.('style')||'')?' '+joined(c)+' ':joined(c)).join('');
  for(const n of doc.getElementsByTagNameNS(NS,'*'))if(['text','exData','picture','date'].includes(n.localName)&&n.parentElement?.localName!=='extras')count(have,words(joined(n)));
  const missing=new Map(),used=new Set(['word/document.xml','word/footnotes.xml','word/endnotes.xml',...model.sections.flatMap(s=>['headers','footers'].flatMap(k=>Object.values(s[k]||{})))].filter(Boolean));
  let total=0,found=0;
@@ -3095,7 +3179,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
    // object. Its original paragraph contract remains present and unchanged.
    const originalRecords=records.flatMap(r=>r.paragraphs||[r]);
    for(const r of records)if(r.paragraphs){
-     if(!X.fitsBlock(r.paragraphs.length,r.text.length,r.tokens.length,flow.options.maxParagraphsPerBlock))
+     if(!X.fitsBlock(r.paragraphs.length,r.text.length,r.tokens.length,flow.options.maxParagraphsPerBlock,!!r.listLabel))
        failures.push('text-block-limit');
      if(r.paragraphs.length<2||r.paragraphSources?.length!==r.paragraphs.length||
         r.text!==r.paragraphs.map(p=>p.text).join('\n')||
@@ -3537,7 +3621,19 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     return {kind:native?'native-text':'rich-text',base:native&&!rec.emptyPlaceholder||styled.length&&styled.every(t=>key(t.style)===key(first))&&!['super','sub'].includes(first.vertical)&&!(first.strikeCount>1)?first:m.base,
       reasons:policy==='rich'?['explicit-rich-profile',...reasons]:reasons};
   }
-  let docLocale='en_US';
+  let docLocale='en_US',automaticLists=false;
+  // XFA 3.3 rich text has real lists (ol, ul, li). They number themselves, but the renderer
+  // chooses the marker position, so they are optional. A list qualifies when Word's labels are
+  // exactly the ones XFA would generate: a plain sequence from the first number, or a bullet.
+  const listStyles={decimal:'decimal',lowerLetter:'lower-alpha',upperLetter:'upper-alpha',lowerRoman:'lower-roman',upperRoman:'upper-roman'},
+    bullets={'•':'disc','\u25CF':'disc','o':'circle','\u25E6':'circle','\u25CB':'circle','\u25AA':'square','\u25A0':'square'};
+  function nativeList(rec) {
+    const items=rec.paragraphs||[rec],first=items[0].listLabel;
+    if(!first||rec.typedList||items.some(p=>!p.listLabel))return null;
+    if(first.format==='bullet'){const type=bullets[first.text];return type&&items.every(p=>p.listLabel.text===first.text)?{tag:'ul',type}:null;}
+    const type=listStyles[first.format];
+    return type&&first.simple&&items.every((p,i)=>p.listLabel.value===i+1)?{tag:'ol',type}:null;
+  }
   function paraXML(rec,m,lh,above,below) {
     const a={};
     if(m.align&&m.align!=='left')a.hAlign=m.align;
@@ -3568,6 +3664,17 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     return m.hyphenate?`<para${attrs(a)}><hyphenation hyphenate="1"/></para>`:`<para${attrs(a)}/>`;
   }
   function paragraphXML(rec,library,policy='auto') {
+    rec.nativeList=automaticLists&&policy!=='native-only'?nativeList(rec):null;
+    // The list supplies its labels and indents its text by half an inch.
+    if(rec.nativeList){
+      const own=rec,plainItem=p=>({...p,paragraphs:undefined,tokens:p.tokens.filter(t=>!t.listLabel)});
+      rec=Object.assign(Object.create(own),{metrics:{...own.metrics,left:Math.max(0,own.metrics.left-36),indent:0,hang:null,tabs:[]},
+        tokens:own.tokens.filter(t=>!t.listLabel),paragraphs:(own.paragraphs||[own]).map(plainItem)});
+      const xml=textXML(rec,library,policy);own.textSerialization=rec.textSerialization;own.prototypeRefs=rec.prototypeRefs;return xml;
+    }
+    return textXML(rec,library,policy);
+  }
+  function textXML(rec,library,policy) {
     const m=rec.metrics,plan=textPlan(rec,policy),s=plan.base,lh=lineMetrics(rec),box=rec.box;
     rec.textSerialization={kind:plan.kind,reasons:plan.reasons,fontMode:library?'shared-prototype':'direct',base:{...s},lineHeightPt:X.round(lh.line)};
     // The draw carries outer spacing. Internal paragraph gaps stay in the XHTML.
@@ -3588,21 +3695,23 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       // Keep actual XHTML paragraphs so Designer can edit each paragraph in the same draw.
       // Outer insets carry the first and last spacing. Internal gaps use XFA 3.3 §27.
       const paragraphs=rec.paragraphs||[rec];
-      const content=paragraphs.map((p,i)=>{
+      let content=paragraphs.map((p,i)=>{
         const markup=p.tokens.map(t=>t.type==='field'?fieldRunXML(t,s):t.type==='text'?textRunXML(t,s):t.type==='tab'?`<span style="${esc('xfa-tab-count:1'+(t.style?(()=>{const diff=inlineStyle(t.style).split(';').filter(x=>!inlineStyle(s).split(';').includes(x)).join(';');return diff?';'+diff:'';})():''))}"/>`:lineRunXML(t,s)).join('');
-        const line=lineMetrics(p),pcss={'line-height':pt(line.line)};
+        const line=lineMetrics(p),pcss=library&&pt(line.line)===pt(lh.line)?{}:{'line-height':pt(line.line)};
         if(m.align&&m.align!=='left')pcss['text-align']=m.align;
         if(rec._tabStops)pcss['xfa-tab-stops']=rec._tabStops;
         if(i+1<paragraphs.length){
           const gap=p.metrics.after+line.extraBelow+paragraphs[i+1].metrics.before;
           if(gap)pcss['margin-bottom']=pt(gap);
         }
-        return `<p style="${esc(css(pcss))}">${markup||'<br/>'}</p>`;
+        const tag=rec.nativeList?'li':'p';
+        return `<${tag}${Object.keys(pcss).length?` style="${esc(css(pcss))}"`:''}>${markup||'<br/>'}</${tag}>`;
       }).join('');
+      if(rec.nativeList)content=`<${rec.nativeList.tag} style="list-style-type:${rec.nativeList.type}">${content}</${rec.nativeList.tag}>`;
       value=`<value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">${content}</body></exData></value>`;
     }
-    const locale=Fidelity.locale(s.language),w=rec.w;
-    return `<draw name="${rec.name}" w="${pt(w)}"${rec.cellParagraph?` colSpan="${rec.colSpan}"`:""}${locale&&locale!==docLocale?` locale="${locale}"`:""}${minH!==null?` minH="${pt(minH)}"`:''}>`+
+    const locale=Fidelity.locale(s.language),w=rec.w,turn=rec.turn,least=Math.max(minH??0,rec.rowMinH||0);
+    return `<draw name="${rec.name}"${turn?` x="${pt(turn.x)}" y="${pt(turn.y)}" rotate="${turn.rotate}"`:''} w="${pt(w)}"${rec.cellParagraph?` colSpan="${rec.colSpan}"`:""}${locale&&locale!==docLocale?` locale="${locale}"`:""}${minH!==null||least?` minH="${pt(least)}"`:''}>`+
       ui+(library?library.ref('font',baseFont(s),rec.sourceInfo?.styleName,rec):baseFont(s))+
       (library?library.ref('para',para,rec.sourceInfo?.styleName,rec):para)+
       marginXML(insets.l,insets.r,insets.t,insets.b)+(rec.border||'')+keep(m.keepLines,m.keepNext)+value+
@@ -3645,7 +3754,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     return rec;
   }
 
-  async function build(model,{onProgress=()=>{},profile=null,grouping=true,sharedStyles=false,textEncoding='auto',workbench=true,overrides=null,inlineFields='floating',embedSourceInfo=false,maxParagraphsPerBlock=X.BLOCK_LIMITS.paragraphs}={}) {
+  async function build(model,{onProgress=()=>{},profile=null,grouping=true,sharedStyles=false,textEncoding='auto',workbench=true,overrides=null,inlineFields='floating',embedSourceInfo=false,automaticLists=false,maxParagraphsPerBlock=X.BLOCK_LIMITS.paragraphs}={}) {
     if(!['floating','fillable'].includes(inlineFields))throw new RangeError('inlineFields must be floating or fillable.');
     if(!Number.isInteger(maxParagraphsPerBlock)||maxParagraphsPerBlock<1||maxParagraphsPerBlock>X.BLOCK_LIMITS.paragraphs)
       throw new RangeError('maxParagraphsPerBlock must be an integer from 1 to '+X.BLOCK_LIMITS.paragraphs+'.');
@@ -3675,11 +3784,12 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       overrides.entries.filter(e=>e?.patch&&Object.keys(e.patch).length).map(e=>[e.key,e.expected?.fingerprint]):[]);
     function compactProse(nodes,place=/\/w:body\[1\]\/w:p\[\d+\]$/){
       function compatibleKey(n){
-        if(n.kind!=='text'||n.role!=='paragraph'||n.frame||n.border||n.empty||n.emptyPlaceholder||
+        if(n.kind!=='text'||!['paragraph','list-item'].includes(n.role)||n.frame||n.border||n.empty||n.emptyPlaceholder||
           n.metrics.keepNext||n.metrics.keepLines||n.metrics.pageBreakBefore||
-          paragraphContracts[n.paragraphId-1].splitReasons.length||n.tokens.some(t=>t.type!=='text'||t.href))return null;
+          paragraphContracts[n.paragraphId-1].splitReasons.length||n.tokens.some(t=>t.type!=='text'&&!(n.listLabel&&t.type==='tab')||t.href))return null;
         const info=model.sourceMap[n.source]||{};
-        if(info.controls?.length||info.bookmarks?.length||info.numbering||
+        // Items of one list level share an object. Items and ordinary paragraphs never do.
+        if(info.controls?.length||info.bookmarks?.length||!!info.numbering!==!!n.listLabel||
           (Number.isInteger(info.outlineLevel)&&info.outlineLevel<9)||
           info.styleChain?.some(s=>/^(?:heading|caption|title|subtitle|toc)/i.test(s.name||s.id))||
           /^(?:heading|caption|title|subtitle|toc)/i.test(info.paragraphStyle||'')||
@@ -3690,7 +3800,8 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         if(overrideKeys.get(key)===info.fingerprint||
           (profile?.names?.[key]&&profile.sourceFingerprints?.[key]===info.fingerprint))return null;
         // Gaps can vary. Each is serialized separately inside the rich text.
-        return JSON.stringify([n.w,{...n.metrics,before:undefined,after:undefined},n.tokens[0].style]);
+        const list=n.listLabel&&[n.listLabel.list,n.listLabel.level,n.tokens.findLast(t=>t.type==='text').style];
+        return JSON.stringify([n.w,{...n.metrics,before:undefined,after:undefined},n.tokens[0].style,list]);
       }
       const keys=nodes.map(compatibleKey),out=[];
       for(let i=0;i<nodes.length;){
@@ -3700,9 +3811,11 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         // starts at the first paragraph that did not fit, with fresh budgets.
         let j=i+1,characters=first.text.length,runs=first.tokens.length;
         while(j<nodes.length&&keys[j]===keys[i]&&nodes[j].paragraphId===nodes[j-1].paragraphId+1){
+          // A number that does not follow on starts another list.
+          if(first.listLabel&&first.listLabel.format!=='bullet'&&nodes[j].listLabel.value!==nodes[j-1].listLabel.value+1)break;
           characters+=1+nodes[j].text.length;
           runs+=nodes[j].tokens.length;
-          if(!X.fitsBlock(j-i+1,characters,runs,blockSize))break;
+          if(!X.fitsBlock(j-i+1,characters,runs,blockSize,!!first.listLabel))break;
           const key=model.sourceMap[nodes[j].source].key+'|text::0';
           if(profile?.names?.[key]||overrideKeys.has(key))break;
           j++;
@@ -3880,10 +3993,10 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       if(placed.length)m.tabs=placed.map(t=>({pos:{center:width/2,right:width}[t.position.align]||0.1,align:t.position.align,leader:t.position.leader}));
       const frame=frameInfo(p,m);
       if(marker){
-        model.issue('FLOW_STATIC_LIST_NUMBERING','List labels are preserved as static paragraph text. Inserting or reordering items in Designer requires updating labels; no automatic renumbering scripts are generated.','warning',source);
+        if(!automaticLists)model.issue('FLOW_STATIC_LIST_NUMBERING','List numbers are typed text, so a new item needs renumbering by hand. Turn on automatic lists to let simple lists number themselves.','warning',source);
         const pr=p._props||{},def=model.numberDefinition(pr.numId,pr.level||0),suffix=def?.suff||'tab';
-        tokens.unshift({type:'text',text:marker.textContent,style:fontStyle(marker,p,model)});
-        if(suffix==='tab')tokens.splice(1,0,{type:'tab',style:fontStyle(marker,p,model)});else if(suffix==='space')tokens.splice(1,0,{type:'text',text:' ',style:fontStyle(marker,p,model)});
+        tokens.unshift({type:'text',text:marker.textContent,style:fontStyle(marker,p,model),listLabel:true});
+        if(suffix==='tab')tokens.splice(1,0,{type:'tab',style:fontStyle(marker,p,model),listLabel:true});else if(suffix==='space')tokens.splice(1,0,{type:'text',text:' ',style:fontStyle(marker,p,model),listLabel:true});
         // Bullet/number remains inline in the SAME object, with a real hanging indent/tab.
         m.indent=finite(pr.indent,-18);
         if(suffix==='tab'&&!m.tabs.some(t=>Math.abs(t.pos-m.left)<0.01))m.tabs.push({pos:m.left,align:'left',leader:'none'});
@@ -3891,7 +4004,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         if(['right','end','center'].includes(def?.align)&&suffix==='tab'&&m.left+m.indent>0){
           // The label ends (or is centred) at the first-line position: a leading tab puts it there.
           m.tabs.push({pos:m.left+m.indent,align:def.align==='center'?'center':'right',leader:'none'});m.tabs.sort((a,b)=>a.pos-b.pos);
-          tokens.unshift({type:'tab',style:fontStyle(marker,p,model)});m.hang={first:0,rest:m.left};
+          tokens.unshift({type:'tab',style:fontStyle(marker,p,model),listLabel:true});m.hang={first:0,rest:m.left};
         }
       }
       const contract={id:paragraphContracts.length+1,source,part,section,fragments:[],splitReasons:tokens.filter(t=>['break','image','input'].includes(t.type)).map(t=>t.kind||t.type)};paragraphContracts.push(contract);
@@ -3926,6 +4039,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         metrics.base=base;
         const rec=record({kind:'text',source,part,section,w:width,text,role:marker?'list-item':'paragraph',
           style:base,metrics,partIndex:partNo,paragraphId:contract.id,sourceEmptyParagraph:p.dataset.emptyParagraph==='true',emptyPlaceholder:emptyFallback||tokens.length===0||p.dataset.emptyParagraph==='true',tokens:chunk,defaultTab:model.defaultTab,empty:!text.trim(),border:frame?edgesXML(frame.sides,frame.fill):'',frame});
+        if(marker&&!partNo&&marker._label)rec.listLabel={...marker._label,text:marker.textContent};
         contract.fragments.push(Object.freeze({partIndex:partNo,text,signature:ParagraphIntegrity.signature(chunk),emptyPlaceholder:rec.emptyPlaceholder}));
         partNo++;return rec;
       };
@@ -4090,6 +4204,36 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       const m=nodes.length&&line.metrics;
       return {kind:'inputRow',role:'form-row',source:line.source,w:line.width,children:nodes,metrics:m,rowLeft:groups[0].x,paragraphId:line.paragraphId};
     }
+    // Rotated text needs the row height. Cells also carry the set height of their row, because
+    // a renderer stretches cells to the tallest cell and not always to the row.
+    function settleRow(row,model){
+      const others=Math.max(0,...row.cells.filter(c=>!c.turn).map(cellHeight));let height=row.h||Math.max(row.minH||0,others);
+      const turned=row.cells.filter(c=>c.turn);
+      for(const c of turned){
+        if(c.rowSpan>1&&!c.nested){
+          c.turn=0;issue('CELL_TEXT_DIRECTION','Rotated text in a merged cell is supported in the first column of a table. This cell is written horizontally.',c.source);continue;
+        }
+        if(!row.minH&&!row.h&&!c.nested){
+          height=Math.max(height,c.padding.top+c.padding.bottom+Math.max(...c.children.map(r=>(r.paragraphs||[r]).reduce((most,p)=>Math.max(most,p.tokens.reduce((sum,t)=>sum+(t.type==='text'?textWidth(t.text,t.style):0),0)),0)+r.metrics.left+r.metrics.right))+2);
+          model.issue('CELL_ROTATED_HEIGHT','A row with rotated text has no set height. It is as tall as its longest rotated line.','warning',c.source);
+        }
+      }
+      for(const c of turned.filter(c=>c.turn)){
+        const length=Math.max(1,height-c.padding.top-c.padding.bottom);
+        for(const r of c.children)r.w=length;
+        const depth=c.children.map(r=>storyHeight([r],length)),free=Math.max(0,c.w-c.padding.left-c.padding.right-depth.reduce((a,b)=>a+b,0));
+        let at=free*({middle:0.5,bottom:1}[c.vAlign]||0);
+        c.children.forEach((r,i)=>{
+          // An object turns around its top left corner. Lines run up from the bottom edge, or down from the top.
+          r.turn={rotate:c.turn,x:c.turn===90?c.padding.left+at:c.w-c.padding.right-at,y:c.turn===90?height-c.padding.bottom:c.padding.top};at+=depth[i];
+        });
+        c.minH=height;
+      }
+      if((row.h||row.minH)&&row.cells.length){
+        const first=row.cells[0],set=row.h||row.minH;
+        if(first.kind==='cell')first.minH=Math.max(first.minH||0,set);else first.rowMinH=set;
+      }
+    }
     async function blocks(elements,width,section,part,depth=0,merge=true) {
       if(depth>16)throw new Error('Flow nesting exceeds the safety limit.');const result=[];
       for(let index=0;index<elements.length;index++){
@@ -4142,13 +4286,19 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
               const cellNode={kind:'cell',source:cell.dataset.source,columnIndex,colSpan:span,rowSpan:cell.rowSpan,w,padding,border:edgesXML(sf.sides,sf.fill),gridGap:cell.dataset.gridGap==='1',mergeContinuations:cell._mergeContinuations||[],children:cell.dataset.gridGap==='1'?[]:await blocks(Array.from(cell.children),Math.max(1,w-padding.left-padding.right),section,part,depth+1)};
               // Paragraphs of one cell form one object, which can then align vertically.
               if(blockSize>1&&cellNode.children.length>1)cellNode.children=compactProse(cellNode.children,/\/w:tc\[\d+\]\/w:p\[\d+\]$/);
+              // Each paragraph of a rotated cell is one rotated text. Its line length is the row height,
+              // which is known once all rows exist.
+              const turned=cell._rotation&&cellNode.children.length&&cellNode.children.every(c=>c.kind==='text'&&!c.frame&&!c.border&&!c.tokens.some(t=>t.type==='field'));
+              if(turned)Object.assign(cellNode,{turn:cell._rotation,vAlign:style.verticalAlign});
+              else if(cell._rotation&&cellNode.children.some(c=>c.kind!=='text'||!c.emptyPlaceholder))issue('CELL_TEXT_DIRECTION','Only cells with plain text can be rotated. This cell is written horizontally.',cell.dataset.source);
               if(cell.rowSpan>1){
                 cellNode.border=edgesXML({...sf.sides,Bottom:null},sf.fill);
                 merges.push({from:ri,to:Math.min(rows.length,ri+cell.rowSpan),col,span,node:cellNode,sides:sf.sides,fill:sf.fill});
                 model.issue('FLOW_VERTICAL_MERGE','Vertically merged cells keep their text in the first row of the merge; the rows below get matching empty cells.','warning',cell.dataset.source);
               }
               const vertical=['middle','bottom'].includes(style.verticalAlign);
-              if(vertical||workbench){
+              if(turned)cells.push(cellNode);
+              else if(vertical||workbench){
                 const text=cellNode.children.length===1&&cellNode.children[0].kind==='text'?cellNode.children[0]:null;
                 const control=cellNode.children.length===1&&cellNode.children[0].kind==='input'&&cellNode.children[0].metrics?cellNode.children[0]:null;
                 // XFA row children may be draws. The row expands the draw to the
@@ -4180,14 +4330,15 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
             const covered=rowNodes.slice(g.from,g.to),first=covered[0],host=first.cells[0],vertical=['middle','bottom'].includes(host.metrics?.vAlign);
             if(!workbench||widths.length<=g.span||merges.some(o=>o!==g&&(o.from<g.from&&o.to>g.from||o.from<g.to&&o.to>g.to)))continue;
             const tall=storyHeight([host],host.w),beside=Math.max(first.minH||0,...first.cells.slice(1).map(c=>storyHeight([c],c.w)));
-            if(!vertical&&tall<=beside+1)continue;
+            if(!vertical&&!host.turn&&tall<=beside+1)continue;
             const rest=widths.slice(g.span),inner=rest.reduce((a,b)=>a+b,0),outline=edgesXML(g.sides,g.fill);
-            host.border=outline;
+            host.border=outline;host.nested=true;
             const rows=covered.map(r=>({...r,cells:r.cells.slice(1).map(c=>Object.assign(c,{columnIndex:c.columnIndex-g.span}))}));
             const nested={kind:'table',source:first.source,partIndex:1,w:inner,columnWidths:rest,rows,left:0,align:'left',headerCount:0,nestedRows:true};
             rowNodes.splice(g.from,g.to-g.from,{kind:'row',source:first.source,partIndex:1,repeatHeader:false,minH:0,intact:covered.every(r=>r.intact),
               cells:[host,{kind:'cell',source:first.cells[1]?.cellSource||first.cells[1]?.source||first.source,partIndex:1,columnIndex:g.span,colSpan:rest.length,rowSpan:1,w:inner,padding:{left:0,right:0,top:0,bottom:0},border:'',gridGap:false,mergeContinuations:[],children:[nested]}]});
           }
+          for(const row of rowNodes.flatMap(r=>[r,...r.cells.flatMap(c=>c.children?.[0]?.nestedRows?c.children[0].rows:[])]))settleRow(row,model);
           // Before Word 2013 the text of the first column lines up with the paragraphs above,
           // so the table's outer edge sits in the margin.
           const outdent=align==='left'&&model.layoutMode<15?cssPt(rows[0]?.cells[0]?.style.paddingLeft):0,edgeLeft=left-outdent;
@@ -4322,6 +4473,13 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     const objects=all.filter(n=>!absorbedObjects.has(n));for(const section of sections)section.draws=section.draws.filter(n=>!absorbedObjects.has(n));
     const result={sections,objects,objectCount:objects.length,sourceSections,spacingParagraphs,paragraphContracts:Object.freeze(paragraphContracts),locale:model.locale||"en_US"};
     Maintain.prepare(result,model,{profile,grouping,sharedStyles,workbench});
+    // A list numbers itself as a whole or not at all, or two parts of it would drift apart.
+    const listed=automaticLists&&textEncoding!=='native-only'?objects.filter(n=>n.listLabel):[],mixed=new Set(listed.filter(n=>!nativeList(n)).map(n=>n.listLabel.list));
+    for(const n of listed){
+      n.typedList=mixed.has(n.listLabel.list);
+      if(!n.typedList)model.issue('FLOW_NATIVE_LISTS','Simple lists number themselves. The form viewer places the numbers, so their position can differ from Word.','warning',n.source);
+      else model.issue('FLOW_LIST_KEPT_STATIC','A list keeps typed numbers because it continues an earlier list or uses a number format of its own.','warning',n.source);
+    }
     // The XML data path follows the Word tag even when an object is renamed in Designer.
     const bindings=new Map();
     for(const n of result.treeNodes){
@@ -4340,9 +4498,13 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       n.binding=prefix+spec.name+(spec.kind==='repeat'?'[*]':'');
     }
     result.inputs=result.treeNodes.filter(n=>n.kind==='input');
+    for(const {spec} of result.inputs){
+      if(!spec.tag&&!spec.alias)model.issue('UNTAGGED_CONTROL','A control has no Word tag, so its data name is generated, for example '+spec.name+'. Give it a tag for a readable name that never changes.','warning',spec.source);
+      if(spec.mapped)model.issue('MAPPED_CONTROL','A control is mapped to custom XML in Word. The form binds it to its tag name instead, not to that XML path.','warning',spec.source);
+    }
     result.maintenance.inputCount=result.inputs.length;
     result.maintenance.fieldCaptionCount=result.inputs.filter(n=>n.caption).length;
-    result.options={...result.options,textEncoding,inlineFields,embedSourceInfo,maxParagraphsPerBlock:blockSize};
+    result.options={...result.options,textEncoding,inlineFields,embedSourceInfo,automaticLists,maxParagraphsPerBlock:blockSize};
     const stats=result.maintenance;
     stats.textBlockLimits={...X.BLOCK_LIMITS,paragraphs:blockSize};
     stats.largestBlockParagraphs=0;
@@ -4398,7 +4560,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         const caption=c?`<caption placement="${c.placement}" reserve="${pt(c.reserve)}">${baseFont(c.style)}${para}<value><text xml:space="preserve">${esc(c.text)}</text></value></caption>`:'';
         const picture=displayPicture(f,n.prompt),language=f.kind==='dateTimeEdit'?Fidelity.locale(f.language):null;
         const extra=(picture?`<format><picture>${esc(picture)}</picture></format>`:'');
-        const place=n.floating?` id="${n.fieldId}" presence="hidden"`:(n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'')+` w="${pt(n.w)}" minH="${pt(n.h+above+below)}"`;
+        const place=n.floating?` id="${n.fieldId}" presence="hidden"`:(n.x!==undefined?` x="${pt(n.x)}" y="${pt(n.y)}"`:'')+` w="${pt(n.w)}" minH="${pt(Math.max(n.h+above+below,n.rowMinH||0))}"`;
         return `<field name="${n.name}"${place}${n.colSpan?` colSpan="${n.colSpan}"`:''}${language&&language!==docLocale?` locale="${language}"`:''}${f.locked?' access="readOnly"':''}><bind match="dataRef" ref="${esc(n.binding)}"/>${meta}${assist('',f.alias||n.caption?.text.trim()||'')}<ui>${ui}</ui>${baseFont(n.style)}${para}<value><${type}${f.maxChars?` maxChars="${f.maxChars}"`:''}>${esc(n.value)}</${type}></value>${extra}${choices}${caption}${layout}</field>`;
       }
       if(n.kind==='row'&&n.control)return `<subform name="${n.name}" layout="row"${n.h?` h="${pt(n.h)}"`:n.minH?` minH="${pt(n.minH)}"`:''}><bind match="dataRef" ref="${esc(n.binding)}"/><occur min="1" initial="1" max="-1"/>${meta}${keep(n.intact)}${nodesXML(n.cells,library,policy)}</subform>`;
@@ -4420,6 +4582,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       if(n.kind==='row')return `<subform name="${n.name}" layout="row"${n.h?` h="${pt(n.h)}"`:n.minH?` minH="${pt(n.minH)}"`:''}>${bind}${meta}${assist(n.repeatHeader||n.isLabelRow?'TH':'')}${keep(n.intact)}${nodesXML(n.cells,library,policy)}</subform>`;
       // An empty cell needs content, or a renderer may drop it and shift the row.
       if(n.kind==='cell'&&!n.children.length)return `<draw name="${n.name}" w="${pt(n.w)}" minH="${pt(n.minH||0)}" colSpan="${n.colSpan}">${meta}${n.border}<value><text/></value></draw>`;
+      if(n.kind==='cell'&&n.turn)return `<subform name="${n.name}" layout="position" colSpan="${n.colSpan}" w="${pt(n.w)}" h="${pt(n.minH)}">${bind}${meta}${keep(true)}${n.border}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='cell')return `<subform name="${n.name}" layout="tb" colSpan="${n.colSpan}" w="${pt(n.w)}"${n.minH?` minH="${pt(n.minH)}"`:''}>${bind}${meta}${keep()}${n.border}${marginXML(n.padding.left,n.padding.right,n.padding.top,n.padding.bottom)}${nodesXML(n.children,library,policy)}</subform>`;
       if(n.kind==='table'){
         // Designer's repeating header row: an overflow leader naming the first row.
@@ -4470,7 +4633,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       manualBreaksPreserved:expectedBreaks.length===manualBreaks.length&&expectedBreaks.every(n=>
         breakByPath.get(n.path)===((n.sourceBreak||n).type==='column'?'contentArea':'pageArea')),
       uniqueXmlIds:ids.size===doc.querySelectorAll('[id]').length,uniqueContainerNames:siblingUnique,validContainerNames:names.every(Maintain.validName),
-      noPositionedBodyText:draws.filter(n=>[...n.children].some(c=>c.localName==='value'&&[...c.children].some(v=>['exData','text'].includes(v.localName)))).every(n=>!['x','y','h','maxH'].some(a=>n.hasAttribute(a))),
+      noPositionedBodyText:draws.filter(n=>[...n.children].some(c=>c.localName==='value'&&[...c.children].some(v=>['exData','text'].includes(v.localName)))).every(n=>!(n.hasAttribute('rotate')?['h','maxH']:['x','y','h','maxH']).some(a=>n.hasAttribute(a))),
       onlyApplicationGeneratedCounterScripts:Array.from(doc.getElementsByTagNameNS(ns,'script')).every(n=>{const field=n.parentElement?.parentElement,id=field?.localName==='field'?field.getAttribute('id'):null,helper=id&&flow.treeNodes.find(t=>t.kind==='counter'&&t.fieldId===id);return helper&&n.textContent===Native.counterProgram(helper.config)&&n.parentElement.getAttribute('activity')==='ready'&&n.parentElement.getAttribute('ref')==='$layout';}),
       interactiveFieldsPreserved:(flow.inputs||[]).every(input=>{
         const field=byFieldPath.get(input.path);
@@ -4508,8 +4671,8 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     faceMetrics=flow.fontFaces||[];refreshSpacing(flow);
     ParagraphIntegrity.verify(flow);
     for(const rec of flow.objects){delete rec.prototypeRefs;delete rec.textSerialization;}
-    const prototypes=new Map(),library=flow.options?.sharedStyles?{ref(type,xml,label,owner){const key=type+':'+label+':'+xml;let p=prototypes.get(key);if(!p){p={id:'Style_'+type+'_'+Maintain.slug(label||'Default')+'_'+Maintain.hash(key),type,label:label||'Default',xml};prototypes.set(key,p);}if(owner){owner.prototypeRefs=owner.prototypeRefs||{};owner.prototypeRefs[type]=p.id;}return `<${type} use="#${p.id}"/>`;}}:null;
-    docLocale=flow.locale||'en_US';faceMetrics=flow.fontFaces||[];traceObjects=!!flow.options?.embedSourceInfo;
+    const prototypes=new Map(),prototypeIds=new Set(),library=flow.options?.sharedStyles?{ref(type,xml,label,owner){const key=type+':'+label+':'+xml;let p=prototypes.get(key);if(!p){const stem=type+'_'+Maintain.slug(label||'Default');let id=stem,k=2;while(prototypeIds.has(id))id=stem+'_'+k++;prototypeIds.add(id);p={id,type,label:label||'Default',xml};prototypes.set(key,p);}if(owner){owner.prototypeRefs=owner.prototypeRefs||{};owner.prototypeRefs[type]=p.id;}return `<${type} use="#${p.id}"/>`;}}:null;
+    docLocale=flow.locale||'en_US';automaticLists=!!flow.options?.automaticLists;faceMetrics=flow.fontFaces||[];traceObjects=!!flow.options?.embedSourceInfo;
     flow.treeNodes.filter(n=>n.kind==='counter'||n.floating).forEach((helper,i)=>{helper.fieldId='FloatingField_'+String(i+1).padStart(3,'0');});
     for(const helper of flow.treeNodes.filter(n=>n.kind==='counter')){
       const rec=helper.owner,section=flow.sections[rec.section-1];
@@ -4544,7 +4707,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     const meta={textSerialization:flow.textSerialization,application:'DOCX XDP Local',version:X.VERSION,mode:'native-flow',layout:'semantic-flow',sourceSHA256:hash,fidelity:'UNVERIFIED_IN_ADOBE',pageCount:null,sectionCount:flow.sections.length,maintenance:flow.maintenance};
     const proto=prototypes.size?'<proto>'+[...prototypes.values()].map(p=>p.xml.replace('<'+p.type,'<'+p.type+' id="'+p.id+'"')).join('')+'</proto>':'';
     flow.prototypeCatalog=[...prototypes.values()].map(({xml,...p})=>p);
-    const xml=`<?xml version="1.0" encoding="UTF-8"?>\n<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" ${timeStamp?`timeStamp="${esc(timeStamp)}"`:""}><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="${flow.root?.name||'sfDocument'}" layout="tb" locale="${esc(flow.locale||"en_US")}">${bind}${xmlMeta('conversionInfo',meta)}${proto}<pageSet relation="${!nestedDuplex&&flow.sections[0].qualified?'duplexPaginated':'orderedOccurrence'}">${!nestedDuplex&&flow.sections[0].qualified?'':'<occur min="1" max="-1"/>'}${masters}</pageSet>${content}</subform></template></xdp:xdp>\n`;
+    const xml=`<?xml version="1.0" encoding="UTF-8"?>\n<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" ${timeStamp?`timeStamp="${esc(timeStamp)}"`:""}><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="${flow.root?.name||'sfDocument'}" layout="tb" locale="${esc(flow.locale||"en_US")}">${bind}${xmlMeta('conversionInfo',meta)}${proto}<pageSet relation="${!nestedDuplex&&flow.sections[0].qualified?'duplexPaginated':'orderedOccurrence'}">${!nestedDuplex&&flow.sections[0].qualified?'':'<occur min="1" max="-1"/>'}${masters}</pageSet>${content}</subform></template>${dataDescription(flow)}</xdp:xdp>\n`;
     const formatted=prettyXML(PreviewProfile.apply(xml));
     if(PreviewProfile.inspect(formatted).status!=='explicit-dynamic-profile')throw new Error('Dynamic PDF preview settings were lost during formatting.');
     validate(formatted,flow);
@@ -4553,6 +4716,23 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       throw Object.assign(new Error('Generated XDP failed mandatory emitted-subset or Adobe implementation checks. No output was produced; permissive source handling cannot bypass invalid generated structure.'),
         {xfaSubset:flow.xfaSubset,adobeAudit:flow.adobeAudit,evidence:{xfaSubset:flow.xfaSubset,adobeCompatibility:flow.adobeAudit,adobeRendering:{status:'not-run'},fullXFASchema:{status:'not-run'}}});
     return formatted;
+  }
+  // The data description lists the XML that the form reads, so Designer can show it in its data
+  // view and a developer can build matching data without reading every binding.
+  function dataDescription(flow) {
+    const top={children:new Map()},groups=new Map(),byKey=new Map(flow.treeNodes.map(n=>[n.key,n]));
+    for(const n of flow.treeNodes){
+      if(!n.binding)continue;
+      let owner=top;
+      if(!n.binding.startsWith('$record.'))for(let p=byKey.get(n.parentKey);p;p=byKey.get(p.parentKey))if(groups.has(p)){owner=groups.get(p);break;}
+      const name=n.binding.replace(/^\$record\./,'').replace(/\[\*\]$/,'');
+      if(!owner.children.has(name))owner.children.set(name,{children:new Map(),repeats:n.binding.endsWith('[*]')});
+      if(n.binding.endsWith('[*]'))groups.set(n,owner.children.get(name));
+    }
+    if(!top.children.size)return '';
+    const write=node=>[...node.children].map(([name,c])=>`<${name}${c.repeats?' dd:minOccur="0" dd:maxOccur="-1"':''}${c.children.size?`>${write(c)}</${name}>`:'/>'}`).join('');
+    const record=flow.root.name;
+    return `<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data xfa:dataNode="dataGroup"/><dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" dd:name="${record}"><${record}>${write(top)}</${record}></dd:dataDescription></xfa:datasets>`;
   }
   function contentAreas(m,s,frame) {
     const top=m.bodyAdjusted?.top??frame.top,h=m.bodyAdjusted?.height??frame.height,widths=s.columns?.widths||[frame.width];
@@ -4574,6 +4754,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     return `<draw name="drawPageBorder" x="${pt(l)}" y="${pt(t)}" w="${pt(r-l)}" h="${pt(b-t)}"><value><rectangle>${['top','right','bottom','left'].map(edge).join('')}</rectangle></value></draw>`;
   }
   // Height estimate from exact line heights and measured wrapping.
+  const cellHeight=c=>c.kind==='text'?storyHeight([c],c.w):c.turn?c.minH||0:storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0);
   function storyHeight(nodes,width) {
     let h=0;
     for(const n of nodes){
@@ -4589,7 +4770,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       else if(n.kind==='pictureLine')h+=n.insets.t+n.insets.b+Math.max(...n.children.map(c=>(c.y||0)+storyHeight([c],n.w)));
       else if(n.kind==='input')h+=n.h+(n.metrics?n.metrics.before+n.metrics.after:0);
       else if(n.kind==='inputRow')h+=n.metrics.before+n.metrics.after+Math.max(...n.children.map(c=>storyHeight([c],c.w)));
-      else if(n.kind==='table')h+=n.rows.reduce((sum,r)=>sum+Math.max(r.minH||0,0,...r.cells.map(c=>c.kind==='text'?storyHeight([c],c.w):storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0))),0);
+      else if(n.kind==='table')h+=n.rows.reduce((sum,r)=>sum+Math.max(r.minH||0,0,...r.cells.map(cellHeight)),0);
       else if(n.children)h+=storyHeight(n.children,n.w||width);
     }
     return h;
@@ -4666,23 +4847,35 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
  root.CompatibilityProbes={cases,zip};
 })(window);
 </script><script>/* Public no-preview API. Parsing uses XML DOM; no HTML element/style/layout required. */
-(function(root){'use strict';
+(function(root){'use strict';const X=root.XDP;
 function checkInventory(model,xml){
  const result=model.textInventory=Validation.inventory(model,xml);
  if(result.missingWords)model.issue('SOURCE_TEXT_MISSING',result.missingWords+' word(s) of the Word file do not appear in the form, for example: '+result.examples.slice(0,6).join(', ')+'.','blocker');
  return result;
 }
-async function convert(file,{strict=true,workbench=true,inlineFields='floating',embedSourceInfo=false,maxParagraphsPerBlock,grouping=true,sharedStyles=false,textEncoding='auto',profile=null,overrides=null,fontFaces=[],timeStamp=null}={}){
- const model=await DocxModel.load(file),flow=await Flow.build(model,{workbench,inlineFields,embedSourceInfo,maxParagraphsPerBlock,grouping,sharedStyles,profile,textEncoding,overrides});flow.fontFaces=fontFaces;
+// Build, check and describe one form. The page and the API share this path. `accepts` may stop
+// the build after a stage, so that the page can show the reason before it writes anything.
+async function assemble(model,{fontFaces=[],overrides=null,timeStamp=null,...options}={},{onProgress=()=>{},accepts=()=>true}={}){
+ const flow=await Flow.build(model,{...options,overrides,onProgress});flow.fontFaces=fontFaces;
  if(overrides){const audit=Regeneration.applyOverrides(flow,overrides);if(audit.conflicts.length||audit.unmatched.length)throw Object.assign(new Error('Override profile conflicts with source; no override changes were applied.'),{overrideAudit:audit});}
- const xml=Flow.createXDP(flow,{hash:model.hash,timeStamp}),fonts=Typography.audit(flow,fontFaces);
- const missing=fonts.filter(f=>f.missingCodepoints?.length);if(missing.length)model.issue('FONT_MISSING_GLYPHS','An inspected local font face lacks required source glyphs.','blocker');
- const inventory=checkInventory(model,xml);
- const evidence=Validation.stages(model,flow,xml);evidence.sourceInventory=inventory;evidence.fonts={faces:fonts,adobeAvailability:'not-verified'};evidence.capabilities=Capabilities.registry();flow.validation=evidence;
- if(strict&&(evidence.sourceInterpretation.status==='blocked'||evidence.xfaSubset.status==='failed'||missing.length))throw Object.assign(new Error('Strict conversion blocked. Inspect error.evidence for unsupported features or invalid mappings.'),{evidence});
- return {model,flow,xml,evidence,semantic:Regeneration.manifest(flow),sourceModel:{format:'docx-xdp-source-model',version:1,units:'points; source raw units retained in provenance',sourceSHA256:model.hash,language:model.language,locale:model.locale,compatibility:model.compatibility,branchSelections:model.compatibilitySelections,sections:flow.sourceSections}};
+ const fonts=flow.requiredFonts=Typography.audit(flow,fontFaces),about={faces:fonts,adobeAvailability:'not-verified'};
+ if(fonts.some(f=>f.missingCodepoints?.length))model.issue('FONT_MISSING_GLYPHS','An inspected local font face lacks required source glyphs.','blocker');
+ if(!accepts())return {model,flow,xml:null,evidence:{...Validation.preflight(model),fonts:about},stopped:'Additional formatting needs review.'};
+ onProgress('Checking text and structure…');
+ const xml=Flow.createXDP(flow,{hash:model.hash,timeStamp});
+ if(xml.length>X.LIMITS.expanded)throw new Error('The XDP exceeds the 160 MiB output limit.');
+ const inventory=checkInventory(model,xml),evidence=Validation.stages(model,flow,xml);
+ Object.assign(evidence,{sourceInventory:inventory,fonts:about,capabilities:Capabilities.registry()});flow.validation=evidence;
+ return {model,flow,xml,evidence,stopped:accepts()?null:'Some source text is missing from the form.'};
 }
-root.Converter={checkInventory,convert,version:root.XDP.VERSION};
+async function convert(file,{strict=true,...options}={}){
+ try{
+  const {model,flow,xml,evidence}=await assemble(await DocxModel.load(file),options);
+  if(strict&&evidence.sourceInterpretation.status==='blocked')throw Object.assign(new Error('Strict conversion blocked. Inspect error.evidence for unsupported features or invalid mappings.'),{evidence});
+  return {model,flow,xml,evidence,semantic:Regeneration.manifest(flow),sourceModel:{format:'docx-xdp-source-model',version:1,units:'points; source raw units retained in provenance',sourceSHA256:model.hash,language:model.language,locale:model.locale,compatibility:model.compatibility,branchSelections:model.compatibilitySelections,sections:flow.sourceSections}};
+ }catch(error){throw X.explain(error);}
+}
+root.Converter={checkInventory,assemble,convert,version:root.XDP.VERSION};
 })(window);
 
 /* Minimal offline UI, version 9.3 (see the version notes in the conversion modules).
@@ -4704,7 +4897,9 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     get workbench(){return $('workbenchMode').checked;},
     get inlineFields(){return $('inlineFields').checked?'floating':'fillable';},
     get maxParagraphsPerBlock(){return this.workbench?Number($('blockSize').value):1;},
-    grouping: true, sharedStyles: false, textEncoding: 'auto'
+    get sharedStyles(){return $('sharedStyles').checked;},
+    get automaticLists(){return $('automaticLists').checked;},
+    grouping: true, textEncoding: 'auto'
   });
   const element = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -4736,6 +4931,7 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
   }
   function clearError() { $('errorBanner').hidden = true; $('errorBanner').textContent = ''; }
   function error(err, conversion = false) {
+    err = X.explain(err);
     $('errorBanner').textContent = err?.message || String(err); $('errorBanner').hidden = false;
     if (conversion) {
       state.output = null;
@@ -4768,8 +4964,7 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
   function refresh() {
     const busy = state.busy, output = state.output, model = state.model;
     // Informational notes stay in the details list but do not raise the banner.
-    const info = /^(ENGINE_PARITY|MC_IGNORED_EXTENSION|MC_BRANCH_SELECTED|COMPAT_SETTING|COMPAT_|SUPERSCRIPT_METRICS|FLOW_STATIC_LIST_NUMBERING|FLOW_LEADER_METRICS|FLOW_LIVE_COUNTERS|THEME_CACHE_DISAGREEMENT|CACHED_FIELDS|FINAL_VIEW|LOCALE_FALLBACK|FLOW_AUTOFIT_TABLE|FLOW_HEADER_REPEAT|FLOATING_HEADER_PICTURE|PAGE_BORDER|SMALL_CAPS|COMMENTS_OMITTED|XML_UNKNOWN_NAMESPACE|FLOW_TABLE_WIDTH_RECONCILED|AUTO_HYPHENATION|WEB_HIDDEN_PRINT_VIEW|CHARACTER_SCALE_PREVIEW|WORD_UNDERLINE_PREVIEW|AT_LEAST_PREVIEW|LIST_SUFFIX_PREVIEW)/;
-    const ws = warnings(), prominent = ws.filter(w => w.severity === 'blocker' || !info.test(w.code)), count = blockers().length, blocked = sourceBlocked();
+    const ws = warnings(), prominent = ws.filter(w => w.level !== 'note'), differs = ws.some(w => w.level === 'layout'), count = blockers().length, blocked = sourceBlocked();
     $('convertCard').setAttribute('aria-busy', String(busy));
     $('dropZone').hidden = !!state.file; $('selectedFile').hidden = !state.file;
     $('mainAction').hidden = !state.file;
@@ -4787,9 +4982,9 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     $('issueTitle').textContent = count ? `${count} issue${count === 1 ? '' : 's'} ${output ? 'in this draft' : 'need' + (count === 1 ? 's' : '') + ' attention'}` : `${prominent.length} note${prominent.length === 1 ? '' : 's'} to review`;
     $('issueHint').textContent = count ? (output ? 'Unsupported formatting may differ from Word.' : 'Resolve the checks, or explicitly allow an unverified draft.') : 'See the conversion notes in Details & tools.';
     $('checksPanel').hidden = !model && !state.evidence;
-    $('checksState').textContent = blocked ? 'Blocked' : output ? (count ? 'Unverified draft' : 'Complete') : 'Not converted';
-    $('checksState').className = 'tag' + (blocked ? ' blocked' : output && !count ? ' passed' : '');
-    $('checksSummary').textContent = output ? 'Conversion checks completed. Adobe rendering is not verified.' : count ? 'These checks prevent silent formatting changes.' : 'Ready to convert with paragraph flow and direct styles.';
+    $('checksState').textContent = blocked ? 'Blocked' : output ? (count ? 'Unverified draft' : differs ? 'Complete, layout differs' : 'Complete') : 'Not converted';
+    $('checksState').className = 'tag' + (blocked ? ' blocked' : output && !count && !differs ? ' passed' : '');
+    $('checksSummary').textContent = output ? (differs && !count ? 'All text is converted. The notes list where the form looks different from Word.' : 'Conversion checks completed. Adobe rendering is not verified.') : count ? 'These checks prevent silent formatting changes.' : 'Ready to convert with paragraph flow and direct styles.';
     $('issuesList').replaceChildren();
     for (const warning of ws) {
       const row = element('li', 'issue'), head = element('div', 'issue-heading');
@@ -4803,7 +4998,7 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     $('downloadReport').disabled = busy || !state.evidence;
     $('downloadStructure').disabled = busy || !output;
     $('validationJSON').textContent = state.evidence ? JSON.stringify(state.evidence, null, 2) : '';
-    $('workbenchMode').disabled = busy; $('inlineFields').disabled = busy || !options.workbench;
+    $('workbenchMode').disabled = $('sharedStyles').disabled = $('automaticLists').disabled = busy; $('inlineFields').disabled = busy || !options.workbench;
     $('blockSize').disabled = busy || !options.workbench;
     if(output){
       const info=output.flow.maintenance;
@@ -4844,26 +5039,10 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     state.evidence = Validation.preflight(model);
     if (sourceBlocked()) { message('Review the detected issues before converting.', 'ready'); showChecks(); return false; }
     message('Creating flowing paragraphs…', 'building'); refresh(); await X.tick();
-    const flow = await Flow.build(model, {...options, profile: state.nameProfile,
-      onProgress: text => message(text, 'building')});
-    flow.fontFaces = state.fontFaces;
-    flow.requiredFonts = Typography.audit(flow, state.fontFaces);
-    if (flow.requiredFonts.some(f => f.missingCodepoints?.length)) model.issue('FONT_MISSING_GLYPHS', 'An inspected local face is missing source glyphs.', 'blocker');
-    state.fonts = Layout.auditFonts(model); state.evidence = Validation.preflight(model);
-    state.evidence.fonts = {faces: flow.requiredFonts, adobeAvailability: 'not-verified'};
-    if (sourceBlocked()) { message('Additional formatting needs review.', 'ready'); showChecks(); return false; }
-    message('Checking text and structure…', 'building');
-    // Flow.createXDP always enforces text, paragraph, XFA-subset and Adobe audit
-    // checks, independently of the optional unsupported-source consent above.
-    const xml = Flow.createXDP(flow, {hash: model.hash});
-    if (xml.length > 160 * 1024 * 1024) throw new Error('The XDP exceeds the 160 MiB output limit.');
-    const inventory = Converter.checkInventory(model, xml);
-    if (sourceBlocked()) { state.evidence = Validation.preflight(model); state.evidence.sourceInventory = inventory; message('Some source text is missing from the form.', 'ready'); showChecks(); return false; }
-    state.evidence = Validation.stages(model, flow, xml);
-    state.evidence.fonts = {faces: flow.requiredFonts, adobeAvailability: 'not-verified'};
-    state.evidence.sourceInventory = inventory;
-    state.evidence.capabilities = Capabilities.registry(); flow.validation = state.evidence;
-    if (state.evidence.xfaSubset.status === 'failed' || state.evidence.adobeCompatibility.status === 'failed') throw new Error('Generated XDP failed structural checks. No output was saved.');
+    const {flow, xml, evidence, stopped} = await Converter.assemble(model, {...options, profile: state.nameProfile, fontFaces: state.fontFaces},
+      {onProgress: text => message(text, 'building'), accepts: () => !sourceBlocked()});
+    state.fonts = Layout.auditFonts(model); state.evidence = evidence;
+    if (stopped) { message(stopped, 'ready'); showChecks(); return false; }
     const hash = await X.sha256(xml);
     state.output = {flow, xml, hash, mode: 'native', bytes: new TextEncoder().encode(xml).length,
       pages: flow.sections.map(s => ({width: s.width, height: s.height, draws: s.draws})),
@@ -4872,7 +5051,13 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     message(`${blockers().length ? 'Draft ready' : 'XDP ready'} · ${textCount.toLocaleString()} text object${textCount === 1 ? '' : 's'} · ${flow.inputs.length} field${flow.inputs.length === 1 ? '' : 's'} · ${formatBytes(state.output.bytes)}`, 'success');
     showObjects(); return state.output;
   }
-  const build = () => task(buildInternal, {conversion: true});
+  // The pressed button is disabled or hidden while a task runs, which drops keyboard focus.
+  const focusLost = () => [document.body, null].includes(document.activeElement) || document.activeElement.disabled || document.activeElement.hidden;
+  async function build() {
+    const result = await task(buildInternal, {conversion: true});
+    if (focusLost()) $(result ? 'downloadXdp' : 'buildBtn').focus();
+    return result;
+  }
 
   function showObjects() {
     const flow = state.output?.flow; $('objectsBody').replaceChildren();
@@ -4912,9 +5097,18 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
     if (!file) return;
     if (file.size > 16 * 1024 * 1024) throw new Error('The naming profile exceeds 16 MiB.');
     const profile = Maintain.validateProfile(JSON.parse(await file.text()));
+    const {name, hash} = state.model;
+    if (profile.sourceName && profile.sourceName !== name && profile.sourceSHA256 !== hash &&
+        !root.confirm(`These names were saved from “${profile.sourceName}”. Use them for “${name}”?`)) {
+      message('Saved names were not loaded.', state.output ? 'success' : 'ready'); return;
+    }
     state.nameProfile = profile; invalidate(); message('Saved names loaded. Convert to apply them.', 'ready');
   }); }
-  function renameObject() { return task(async () => {
+  async function renameObject() {
+    await rename();
+    if (focusLost() && !$('objectInspector').hidden) $('objectNameInput').focus();
+  }
+  function rename() { return task(async () => {
     const flow = state.output?.flow, node = flow?.treeNodes.find(n => n.key === state.selectedKey);
     if (!node) throw new Error('Select an object first.');
     const name = $('objectNameInput').value.trim();
@@ -4972,7 +5166,7 @@ root.Converter={checkInventory,convert,version:root.XDP.VERSION};
   $('resetBtn').onclick = reset; $('buildBtn').onclick = build;
   $('downloadXdp').onclick = () => { if (state.output && !state.busy) save(new Blob([state.output.xml], {type: 'application/xml'}), baseName() + (blockers().length ? '.draft.xdp' : '.xdp')); };
   $('reviewIssues').onclick = showChecks;
-  $('blockSize').onchange = $('inlineFields').onchange = $('workbenchMode').onchange = () => {
+  $('blockSize').onchange = $('inlineFields').onchange = $('sharedStyles').onchange = $('automaticLists').onchange = $('workbenchMode').onchange = () => {
     if(state.busy)return;
     invalidate(); clearError();
     if(state.model)message('Structure changed. Convert to rebuild the hierarchy.', 'ready');
