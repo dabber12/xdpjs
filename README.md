@@ -103,6 +103,8 @@ XFA has no equivalent for some Word features. All of these except the justified 
 ## Strict export and drafts
 
 - **Complete, layout differs** means that all text was converted, but the form looks different from Word in the places that the notes list.
+- Two controls share a value only if they have the same Word tag and hold the same text or date, or if Word maps both to the same XML. Different tags that lead to the same data name, such as `Option-A` and `Option A`, block strict export. So do two tick boxes or lists with one tag.
+- The saved name of a combined text block is reused while at least half of its paragraphs are unchanged.
 - A naming profile records the document it came from. The page asks before it uses the names for another document.
 - After conversion, FormSync reads the Word file again and compares its words with the form. Missing text blocks strict export, even if the converter itself did not notice the loss.
 - Duplicate bindings, invalid dates, ambiguous controls and unsupported repeat structures require review. Use a single template item, with a separate data record for each instance.

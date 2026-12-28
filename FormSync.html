@@ -723,6 +723,14 @@ root.SourceModel={SourceNode,node:(tag,cls)=>new SourceNode(tag,cls),text,values
 (function(root){'use strict';const X=root.XDP,N=X.NS;
 const capabilityNS=new Set([N.w,N.a,N.wp,N.pic,N.r,N.m,N.rel,N.ct,N.cp,N.dc,N.xml,'http://schemas.microsoft.com/office/word/2010/wordprocessingShape','http://schemas.microsoft.com/office/word/2010/wordprocessingGroup']);
 const effects={usePrinterMetrics:'Printer-dependent text measurement changes line and page breaks.',suppressTopSpacing:'Suppresses minimum/exact line spacing at page tops.',suppressSpacingAtTopOfPage:'Suppresses paragraph spacing at page tops.',suppressSpBfAfterPgBrk:'Suppresses paragraph spacing following a page break.',doNotUseHTMLParagraphAutoSpacing:'Controls Word automatic paragraph spacing.',doNotExpandShiftReturn:'Changes justification on manual line-break lines.',useWord2002TableStyleRules:'Changes conditional table style rules.',useWord2010TableStyleRules:'Changes conditional table style rules.',layoutRawTableWidth:'Changes interpretation of raw table widths.',layoutTableRowsApart:'Changes table row layout.',useFELayout:'Changes East Asian layout.',balanceSingleByteDoubleByteWidth:'Changes mixed-script character widths.',adjustLineHeightInTable:'Changes line heights inside tables.',doNotAutofitConstrainedTables:'Changes constrained table AutoFit.',suppressBottomSpacing:'Changes paragraph spacing at page bottoms.',doNotBreakWrappedTables:'Changes wrapped table page breaking.'};
+// The first choice whose namespaces are all supported, else the fallback.
+function branch(alternate){
+ const options=[...alternate.children].filter(c=>c.namespaceURI===N.mc);
+ return options.find(choice=>{
+  const requires=(choice.getAttribute('Requires')||'').trim().split(/\s+/).filter(Boolean);
+  return choice.localName==='Choice'&&requires.length&&requires.every(p=>capabilityNS.has(X.canonicalNS(choice.lookupNamespaceURI(p))));
+ })||options.find(c=>c.localName==='Fallback');
+}
 function preprocess(doc,model,part){
  const visit=(parent,inherited=new Set(),inheritedProcess=[])=>{
   if(parent.nodeType!==1)return;
@@ -732,11 +740,7 @@ function preprocess(doc,model,part){
   for(const p of must){const ns=parent.lookupNamespaceURI(p);if(!capabilityNS.has(X.canonicalNS(ns)))throw new Error(part+': unsupported mc:MustUnderstand namespace '+p);}
   for(const n of [...parent.children]){
    if(n.namespaceURI===N.mc&&n.localName==='AlternateContent'){
-    let selected=null;for(const choice of [...n.children].filter(c=>c.namespaceURI===N.mc&&c.localName==='Choice')){
-      const requires=(choice.getAttribute('Requires')||'').trim().split(/\s+/).filter(Boolean);
-      if(requires.length&&requires.every(p=>capabilityNS.has(X.canonicalNS(choice.lookupNamespaceURI(p))))) {selected=choice;break;}
-    }
-    selected=selected||[...n.children].find(c=>c.namespaceURI===N.mc&&c.localName==='Fallback');
+    const selected=branch(n);
     model.compatibilitySelections.push({part,selected:selected?.localName||null,requires:selected?.getAttribute('Requires')||null});
     if(!selected){model.issue('MC_NO_SUPPORTED_BRANCH','No supported branch or fallback exists in mc:AlternateContent.','blocker',part);n.remove();continue;}
     visit(selected,ignore,processNames);n.replaceWith(...Array.from(selected.childNodes));model.issue('MC_BRANCH_SELECTED','A markup-compatibility branch was selected by namespace capabilities; non-selected content was not rendered.','warning',part);continue;
@@ -782,7 +786,7 @@ function settings(model){const rootEl=model.settings?.documentElement,compat=X.c
  if(!model.language)model.issue('LOCALE_FALLBACK','No source default language was declared; the document locale defaults to en_US and is marked as a fallback.','warning');
  else if(!Fidelity.locale(model.language))model.issue('LOCALE_UNMAPPED','Source language '+model.language+' has no unambiguous implemented XFA locale mapping.','blocker');
 }
-root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
+root.Compatibility={branch,preprocess,settings,capabilityNS:[...capabilityNS]};
 })(window);
 
 /* Source numbering resolution, independent of the preview and rendered lines.
@@ -1104,7 +1108,10 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       const tag=V(data,'name')||null,stem=tag&&!/^(?:Text|Check|Dropdown)\d+$/i.test(tag)?tag:null;
       let name=tag&&Maintain.validName(tag)?tag:'Field_'+(tag?Maintain.slug(tag):source);
       // Copied legacy fields often repeat or lose their bookmark name. Each keeps its own value.
-      const used=this.legacyNames||(this.legacyNames=new Map()),count=(used.get(name)||0)+1;used.set(name,count);
+      // The same field can be read again, for example in a header that two sections use.
+      const used=this.legacyNames||(this.legacyNames=new Map()),sources=used.get(name)||[];
+      if(!sources.includes(source))sources.push(source);used.set(name,sources);
+      const count=sources.indexOf(source)+1;
       if(count>1){this.issue('LEGACY_FIELD_NAME','Several legacy form fields are named '+name+'. Later ones get a numbered data name.','warning',source);name+='_'+count;}
       const spec={name,tag:stem,alias:V(data,'helpText')||null,source:source+'_'+name,legacy:true,placeholder:false,locked:C(data,'enabled')?!ON(C(data,'enabled')):false,language:null};
       if(kind==='FORMCHECKBOX'){
@@ -2072,6 +2079,8 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
       }
       return output;
     }
+    // Warnings and counters of a build stay in its model. Another build reads the document again.
+    fresh() { return DocxModel.load({name: this.name, arrayBuffer: async () => this.bytes}); }
     static async load(file) {
       const bytes=await file.arrayBuffer(), info=X.zipPreflight(bytes);
       const zip=await JSZip.loadAsync(bytes,{checkCRC32:false,createFolders:false});
@@ -2176,7 +2185,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
        const g=logical('content-control',control.alias||control.tag||'ContentControl',[],w,control.source||first.source,{control});
        g.children=groupScope(slice,w,model,[...activeControls,control.key],semantic,workbench);output.push(g);i=j;
      }else{
-       if(first.kind==='table')for(const row of first.rows)for(const cell of row.cells)if(cell.kind==='cell')cell.children=groupScope(cell.children,cell.w-cell.padding.left-cell.padding.right,model,activeControls,semantic,workbench);
+       if(first.kind==='table')for(const row of first.rows)for(const cell of row.cells)if(cell.kind==='cell')cell.children=groupScope(cell.children,cell.w-cell.padding.left-cell.padding.right,model,row.control?[...activeControls,...(sourceInfo(row,model).controls||[]).map(c=>c.key)]:activeControls,semantic,workbench);
        if(first.kind==='columns')for(const column of first.children)column.children=groupScope(column.children,column.w,model,activeControls,semantic,workbench);
        if(first.kind==='group')first.children=groupScope(first.children,first.w,model,activeControls,semantic,workbench);
        output.push(first);i++;
@@ -2496,6 +2505,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      s.body=wrapCounters(wrapInsets(s.body,s.bodyWidth));
      if(workbench)s.body=simplify(s.body);
      s.children=s.body;rootNode.children.push(s);
+     for(const m of s.masters)for(const f of m.floats||[])if(f.children)f.children=wrapCounters(f.children);
      for(const m of s.masters)for(const area of ['header','footer']){if(grouping)m[area]=groupScope(m[area],s.bodyWidth,model,[],true,workbench);m[area]=wrapCounters(wrapInsets(m[area],s.bodyWidth));if(workbench)m[area]=simplify(m[area]);}
    }
    if(!flow.sections.every((s,i)=>{const after=flatten(s.body);return after.length===rawOrder[i].length&&after.every((n,j)=>n===rawOrder[i][j]);}))throw new Error('Semantic grouping changed source object order.');
@@ -2533,8 +2543,12 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
      // A path alone is not an identity after edits: require the same source content.
      // This non-cryptographic fingerprint prevents accidental name reassignment, not tampering.
      const savedFingerprint=profile?.sourceFingerprints?.[key];
-     if(name&&n.kind==='text'&&savedFingerprint&&savedFingerprint!==info.fingerprint&&
-        (n.paragraphs&&info.identity!=='persistent-source-id'||profile.sourceSHA256===model.hash))name=null;
+     if(name&&n.kind==='text'&&savedFingerprint&&savedFingerprint!==info.fingerprint){
+       // A block keeps its name while at least half of its paragraphs are the ones that were named.
+       const before=profile.blockFingerprints?.[key],now=new Set((n.paragraphSources||[]).map(p=>p.fingerprint));
+       const kept=before?.length&&before.filter(f=>now.has(f)).length*2>=before.length;
+       if(profile.sourceSHA256===model.hash||n.paragraphs&&(info.identity!=='persistent-source-id'||!kept))name=null;
+     }
      if(name&&info.identity==='source-path'&&!(profile.sourceSHA256&&model.hash&&profile.sourceSHA256===model.hash)&&profile.sourceFingerprints?.[key]!==info.fingerprint)name=null;
      // Without Word's paragraph ids, an insertion moves every later path. Unique content
      // still identifies an object, as long as neither file repeats it.
@@ -2617,6 +2631,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
  function validateProfile(p){
    if(!p||p.format!=='docx-xdp-naming-profile'||p.version!==1||!p.names||typeof p.names!=='object'||Array.isArray(p.names))throw new Error('This is not a supported naming profile.');
    if(p.sourceFingerprints!==undefined&&(!p.sourceFingerprints||typeof p.sourceFingerprints!=='object'||Array.isArray(p.sourceFingerprints)||Object.keys(p.sourceFingerprints).length>200000||!Object.entries(p.sourceFingerprints).every(([k,v])=>k.length<=4000&&typeof v==='string'&&/^[a-f0-9]{16}$/.test(v))))throw new Error('Naming profile contains invalid source fingerprints.');
+   if(p.blockFingerprints!==undefined&&(!p.blockFingerprints||typeof p.blockFingerprints!=='object'||Object.keys(p.blockFingerprints).length>200000||!Object.values(p.blockFingerprints).every(list=>Array.isArray(list)&&list.length<=100&&list.every(v=>typeof v==='string'&&/^[a-f0-9]{16}$/.test(v)))))throw new Error('Naming profile contains invalid block fingerprints.');
    if(p.sourceName!==undefined&&(typeof p.sourceName!=='string'||p.sourceName.length>1000))throw new Error('Naming profile has an invalid document name.');
    const names=new Set();if(Object.keys(p.names).length>200000)throw new Error('Naming profile exceeds the object limit.');
    for(const [key,name] of Object.entries(p.names)){
@@ -2625,7 +2640,7 @@ root.Compatibility={preprocess,settings,capabilityNS:[...capabilityNS]};
    }
    return p;
  }
- function profile(flow,model){return {format:'docx-xdp-naming-profile',version:1,sourceName:model.name,sourceSHA256:model.hash,sourceFingerprints:Object.fromEntries(flow.treeNodes.filter(n=>n.sourceInfo?.fingerprint).map(n=>[n.key,n.sourceInfo.fingerprint])),names:Object.fromEntries(flow.treeNodes.map(n=>[n.key,n.name]))};}
+ function profile(flow,model){return {format:'docx-xdp-naming-profile',version:1,sourceName:model.name,sourceSHA256:model.hash,sourceFingerprints:Object.fromEntries(flow.treeNodes.filter(n=>n.sourceInfo?.fingerprint).map(n=>[n.key,n.sourceInfo.fingerprint])),blockFingerprints:Object.fromEntries(flow.treeNodes.filter(n=>n.paragraphSources).map(n=>[n.key,n.paragraphSources.map(p=>p.fingerprint)])),names:Object.fromEntries(flow.treeNodes.map(n=>[n.key,n.name]))};}
  function manifest(flow,model){
    const serialize=n=>({key:n.key,name:n.name,path:n.path,kind:n.kind,binding:n.binding,inputType:n.spec?.kind,caption:n.caption?.text,sourceBreak:n.sourceBreak,role:n.role||n.purpose,label:n.label||n.text,source:n.source,paragraphSources:n.paragraphSources,sourcePart:n.sourceInfo?.part,sourcePath:n.sourceInfo?.path,identity:n.sourceInfo?.identity,sourceStyle:n.sourceInfo?.paragraphStyle,styleRef:n.styleRef,prototypeRefs:n.prototypeRefs,numbering:n.numbering,widthPt:n.w||n.bodyWidth,sourceLayout:n.sourceLayout,columnWidths:n.columnWidths,widthResolution:n.widthResolution,headerCount:n.headerCount,counter:n.counter,counterConfig:n.config,cellSource:n.cellSource,cellSourceInfo:n.cellSourceInfo,gridGap:n.gridGap,mergeContinuations:n.mergeContinuations,spacingSources:n.spacingSources,children:children(n).map(serialize)});
    return {format:'docx-xdp-structure',version:1,applicationVersion:X.VERSION,sourceName:model.name,sourceSHA256:model.hash,maintenance:flow.maintenance,checks:flow.structuralChecks||null,
@@ -3109,38 +3124,55 @@ function inventory(model,xml){
  const have=new Map(),doc=X.xml(xml,'Inventory');
  const joined=n=>[...n.childNodes].map(c=>c.nodeType===3?c.data:['p','li','br','sup','sub'].includes(c.localName)||/xfa-tab-count/.test(c.getAttribute?.('style')||'')?' '+joined(c)+' ':joined(c)).join('');
  for(const n of doc.getElementsByTagNameNS(NS,'*'))if(['text','exData','picture','date'].includes(n.localName)&&n.parentElement?.localName!=='extras')count(have,words(joined(n)));
- const missing=new Map(),used=new Set(['word/document.xml','word/footnotes.xml','word/endnotes.xml',...model.sections.flatMap(s=>['headers','footers'].flatMap(k=>Object.values(s[k]||{})))].filter(Boolean));
+ const missing=new Map(),used=new Set(['word/document.xml','word/footnotes.xml','word/endnotes.xml',...model.sections.flatMap(s=>['headers','footers'].flatMap(k=>
+  // Word keeps references to first-page and even-page stories that are switched off.
+  Object.entries(s[k]||{}).filter(([type])=>type==='default'||type==='first'&&s.titlePage||type==='even'&&model.evenHeaders).map(([,path])=>path)))].filter(Boolean));
  let total=0,found=0;
+ // Only the branch that a reader with our capabilities selects is part of the document.
+ const unselected=n=>['Choice','Fallback'].includes(n.localName)&&n.parentElement?.localName==='AlternateContent'&&Compatibility.branch(n.parentElement)!==n;
  const dated=n=>n.localName==='sdt'&&[...n.children].some(k=>k.localName==='sdtPr'&&[...k.children].some(d=>d.localName==='date'&&d.getAttributeNS(d.namespaceURI,'fullDate')));
  for(const [part,raw] of model.rawParts){
   if(!used.has(part))continue;
   const source=X.xml(raw,part),styles=new Set([...model.styles].filter(([,st])=>[...st.getElementsByTagNameNS('*','vanish')].length).map(([id])=>id));
+  // Text between the start and the result of a finished field belongs to its instruction, such as
+  // a page number inside an IF condition. Word never shows it. An unfinished field hides nothing.
+  const instruction=new Set(),open=[];
+  for(const n of source.getElementsByTagNameNS('*','*')){
+   if(n.localName==='t')for(const f of open){if(!f.result)f.texts.push(n);}
+   else if(n.localName==='fldChar'){
+    const type=n.getAttributeNS(n.namespaceURI,'fldCharType');
+    if(type==='begin')open.push({texts:[],result:false});
+    else if(type==='separate'&&open.length)open.at(-1).result=true;
+    else if(type==='end'&&open.length)for(const t of open.pop().texts)instruction.add(t);
+   }
+  }
   for(const p of source.getElementsByTagNameNS('*','p')){
    if(X.canonicalNS(p.namespaceURI)!==W)continue;
    // Skip deleted content and the compatibility copy of a drawing.
-   let skip=false;for(let a=p.parentElement;a&&!skip;a=a.parentElement)skip=a.localName==='Fallback'&&a.parentElement.firstElementChild?.localName==='Choice'||a.localName==='tr'&&[...a.children].some(k=>k.localName==='trPr'&&[...k.children].some(d=>d.localName==='del'))||dated(a);
+   let skip=false;for(let a=p.parentElement;a&&!skip;a=a.parentElement)skip=unselected(a)||a.localName==='tr'&&[...a.children].some(k=>k.localName==='trPr'&&[...k.children].some(d=>d.localName==='del'))||dated(a);
    if(skip)continue;
    let line='';
    const walk=(n,field)=>{for(const c of n.children){
     const name=c.localName;
-    if(['del','moveFrom','Fallback','pPr','p','sdtPr','rPr','delText','instrText'].includes(name)&&(name!=='Fallback'||c.parentElement.querySelector(':scope > *')?.localName==='Choice'))continue;
+    if(['del','moveFrom','pPr','p','sdtPr','rPr','delText','instrText'].includes(name)||unselected(c))continue;
     if(name==='r'&&X.canonicalNS(c.namespaceURI)===W){const pr=[...c.children].find(k=>k.localName==='rPr');if(pr&&[...pr.children].some(k=>k.localName==='vanish'&&!['0','false','off'].includes(k.getAttributeNS(k.namespaceURI,'val'))||k.localName==='rStyle'&&styles.has(k.getAttributeNS(k.namespaceURI,'val'))))continue;
      if(pr&&[...pr.children].some(k=>k.localName==='vertAlign')){line+=' ';walk(c);line+=' ';continue;}}
     // A date control stores a real date. Its month name is produced by the display format.
     if(dated(c))continue;
-    if(name==='t'&&X.canonicalNS(c.namespaceURI)===W)line+=c.textContent;else if(['tab','br','cr','ptab'].includes(name))line+=' ';else walk(c);
+    if(name==='t'&&X.canonicalNS(c.namespaceURI)===W)line+=instruction.has(c)?'':c.textContent;else if(['tab','br','cr','ptab','noBreakHyphen','softHyphen'].includes(name))line+=' ';
+    // A symbol can become a letter. The words that touch it cannot be compared.
+    else if(name==='sym')line+='\uE000';else walk(c);
    }};
    walk(p);
    const mark=[...p.children].find(k=>k.localName==='pPr'),style=mark&&[...mark.children].find(k=>k.localName==='pStyle');
    if(style&&styles.has(style.getAttributeNS(style.namespaceURI,'val')))continue;
-   for(const w of words(line)){
+   for(const w of words(line.replace(/[\p{L}\p{M}\p{N}]*\uE000[\p{L}\p{M}\p{N}\uE000]*/gu,' '))){
     total++;const left=have.get(w)||0;
     if(left>0){have.set(w,left-1);found++;}else missing.set(w,(missing.get(w)||0)+1);
    }
   }
  }
- // Numbers inside page counters and list labels are regenerated, so digits alone are not a loss.
- const lost=[...missing].filter(([w])=>!/^\p{N}+$/u.test(w));
+ const lost=[...missing];
  return {status:lost.length?'review-required':'passed',sourceWords:total,matchedWords:found,missingWords:lost.reduce((a,[,c])=>a+c,0),examples:lost.slice(0,12).map(([w])=>w)};
 }
 function preflight(model){const blockers=[...model.warnings.values()].filter(w=>w.severity==='blocker');return {sourceInterpretation:{status:blockers.length?'blocked':'passed-with-limitations',blockers:blockers.map(w=>w.code),namespaceAware:true,browserLayoutDependency:false},xfaSubset:{status:'not-run',scope:'emitted-XFA-3.3-subset'},adobeCompatibility:{status:'not-run',completeXFAConformance:false},fullXFASchema:{status:'not-run'},wordReferenceRendering:{status:'not-run'},adobeRendering:{status:'not-run'},designerRoundTrip:{status:'not-run'},visualEquality:{status:'not-run'},groupingBoundaries:{status:'not-run',renderedPaginationVerified:false}};}
@@ -3224,7 +3256,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
      const children=n.kind==='table'&&n.headerNode?[n.headerNode,...n.rows.slice(n.headerCount)]:n.children||n.rows||n.cells||[];
      for(const c of children)walk(c);
    };
-   for(const s of flow.sections){for(const n of s.body)walk(n);for(const m of s.masters)for(const n of [...m.header,...m.footer])walk(n);}
+   for(const s of flow.sections){for(const n of s.body)walk(n);for(const m of s.masters)for(const area of ['header','footer'])for(const n of [...m[area],...(m.floats||[]).filter(f=>f.area===area)])walk(n);}
    const leafSet=new Set(leaves);
    if(leaves.length!==records.length||records.some(r=>!leafSet.has(r)))failures.push('render-tree-inventory');
    if(leaves.some((r,i)=>r!==records[i]))failures.push('paragraph-order');
@@ -4127,7 +4159,9 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
         item={kind:'shape',role:'shape',source,shape,w,h,label:shape.title||shape.name||'',children:await blocks(shape.blocks,inner,section,part,1)};
       }else item=await pictureRecord(t,{model,width:Infinity,record,source,part,section});
       if(!anchor)return item;
-      item.x=0;item.y=0;
+      // The position inside a cell or text box. Body text and headers resolve the page position later.
+      const near=(spec,span,size,rels)=>!spec||!rels.includes(spec.rel||rels[0])?0:Math.max(0,spec.align?({center:0.5,right:1,bottom:1,outside:1}[spec.align]||0)*Math.max(0,span-size):spec.offset||0);
+      item.x=near(anchor.h,width,w,['column','character']);item.y=near({...anchor.v,align:null},0,h,['paragraph','line']);
       return {kind:'float',role:'floating-object',source,w:width,anchor,wrap:anchor.wrap,children:[item]};
     }
     // Resolve anchors once the position of every paragraph can be estimated, and narrow the
@@ -4288,7 +4322,9 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
               if(blockSize>1&&cellNode.children.length>1)cellNode.children=compactProse(cellNode.children,/\/w:tc\[\d+\]\/w:p\[\d+\]$/);
               // Each paragraph of a rotated cell is one rotated text. Its line length is the row height,
               // which is known once all rows exist.
-              const turned=cell._rotation&&cellNode.children.length&&cellNode.children.every(c=>c.kind==='text'&&!c.frame&&!c.border&&!c.tokens.some(t=>t.type==='field'));
+              // A repeating section inside the cell needs the cell as its container.
+              const outside=new Set((model.sourceMap[cellNode.source]?.controls||[]).map(c=>c.key)),repeats=c=>(model.sourceMap[c.source]?.controls||[]).some(o=>o.spec?.kind==='repeat'&&!outside.has(o.key));
+              const turned=cell._rotation&&cellNode.children.length&&cellNode.children.every(c=>c.kind==='text'&&!repeats(c)&&!c.frame&&!c.border&&!c.tokens.some(t=>t.type==='field'));
               if(turned)Object.assign(cellNode,{turn:cell._rotation,vAlign:style.verticalAlign});
               else if(cell._rotation&&cellNode.children.some(c=>c.kind!=='text'||!c.emptyPlaceholder))issue('CELL_TEXT_DIRECTION','Only cells with plain text can be rotated. This cell is written horizontally.',cell.dataset.source);
               if(cell.rowSpan>1){
@@ -4303,12 +4339,12 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
                 const control=cellNode.children.length===1&&cellNode.children[0].kind==='input'&&cellNode.children[0].metrics?cellNode.children[0]:null;
                 // XFA row children may be draws. The row expands the draw to the
                 // tallest cell, so native para.vAlign aligns without coordinates.
-                if(workbench&&control&&cell.rowSpan===1){
+                if(workbench&&control&&cell.rowSpan===1&&!repeats(control)){
                   // A cell that holds one control is that field, as in a table drawn in Designer.
                   Object.assign(control,{cellParagraph:true,cellSource:cellNode.source,cellSourceInfo:model.sourceMap[cellNode.source],columnIndex,colSpan:span,w,border:cellNode.border,
                     cellPadding:{...padding},vAlign:vertical?style.verticalAlign:undefined});
                   cells.push(control);
-                }else if(text&&!text.box&&!text.frame&&!text.border&&!text.tokens.some(t=>t.type==='field')&&(workbench||cell.rowSpan===1)&&
+                }else if(text&&!repeats(text)&&!text.box&&!text.frame&&!text.border&&!text.tokens.some(t=>t.type==='field')&&(workbench||cell.rowSpan===1)&&
                     (vertical||!model.sourceMap[text.source]?.controls?.length)){
                   Object.assign(text,{cellParagraph:true,cellSource:cellNode.source,cellSourceInfo:model.sourceMap[cellNode.source],columnIndex,colSpan:span,w,border:cellNode.border});
                   text.metrics.vAlign=style.verticalAlign;
@@ -4459,7 +4495,19 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
             const doc=await model.readPart(path),save=model.counterState;model.counterState=new Map();model.fieldStacks[path]=[];
             let e;try{e=await model._blocks(Array.from(doc?.documentElement.children||[]),path);}finally{model.counterState=save;}
             
-            sourceSections.at(-1).stories=sourceSections.at(-1).stories||[];sourceSections.at(-1).stories.push({type:master.type,area,part:path,blocks:e.map(SourceModel.snapshotNode)});master[area]=await blocks(e,fullWidth,i+1,path);
+            sourceSections.at(-1).stories=sourceSections.at(-1).stories||[];sourceSections.at(-1).stories.push({type:master.type,area,part:path,blocks:e.map(SourceModel.snapshotNode)});const from=all.length;master[area]=await blocks(e,fullWidth,i+1,path);
+            // Shapes with a position of their own are placed on the page, like floating pictures.
+            const shapes=[],texts=n=>n.kind==='text'?[n]:(n.children||n.rows||n.cells||[]).flatMap(texts);
+            for(let k=master[area].length-1;k>=0;k--){
+              const node=master[area][k],item=node.kind==='float'?node.children[0]:null;if(!item)continue;
+              if(node.wrap==='topAndBottom'){node.reserve=item.y+item.h+(node.anchor.dist?.b||0);continue;}
+              Object.assign(item,{anchor:node.anchor,area});shapes.unshift(item);master[area].splice(k,1);
+            }
+            if(shapes.length){
+              const inside=new Set(shapes.flatMap(texts)),own=all.splice(from);
+              all.push(...own.filter(r=>!inside.has(r)),...own.filter(r=>inside.has(r)));
+              (master.floats||(master.floats=[])).push(...shapes);
+            }
             for(const f of floats.splice(0)){f.area=area;(master.floats||(master.floats=[])).push(f);}
           }
           if(master.type==='first'&&marginPictures.length)(master.floats||(master.floats=[])).push(...marginPictures.splice(0));
@@ -4485,15 +4533,19 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     for(const n of result.treeNodes){
       if(n.kind!=='input'&&n.control?.spec?.kind!=='repeat')continue;
       const spec=n.spec||n.control.spec;
-      const scope=n.sourceInfo?.controls?.filter(c=>c.spec?.kind==='repeat').at(-1);
+      // A repeating row lists itself among its controls. Its data belongs to the scope around it.
+      const scope=n.sourceInfo?.controls?.filter(c=>c.spec?.kind==='repeat'&&!(n.kind!=='input'&&c.key===n.control?.key)).at(-1);
       const prefix=scope?'':'$record.';
       const key=(scope?.key||'')+'|'+spec.name;
       const previous=bindings.get(key);
       // Controls that Word maps to the same XML node share one value on purpose.
       // The same tag in another header, or repeated with the same answer, is one value too.
-      const shared=previous&&previous.spec.kind===spec.kind&&(spec.mapped&&previous.spec.mapped===spec.mapped||previous.part!==n.part||previous.value===n.value&&!!n.value&&spec.kind!=='repeat');
+      // Two tick boxes or lists with one tag can hold different answers later, so they never share.
+      const same=previous&&(spec.tag||spec.alias||spec.source)===(previous.spec.tag||previous.spec.alias||previous.spec.source);
+      const shared=previous&&previous.spec.kind===spec.kind&&(spec.mapped&&previous.spec.mapped===spec.mapped||same&&(previous.part!==n.part||previous.value===n.value&&!!n.value&&['textEdit','dateTimeEdit'].includes(spec.kind)));
       if(shared&&!(spec.mapped&&previous.spec.mapped===spec.mapped))model.issue('SHARED_BINDING','Controls with the tag '+spec.name+' share one data value.','warning',spec.source);
-      if(previous&&previous.spec.source!==spec.source&&!shared)model.issue('DUPLICATE_BINDING','Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.','blocker',spec.source);
+      if(previous&&previous.spec.source!==spec.source&&!shared)model.issue('DUPLICATE_BINDING',same?'Multiple controls use '+spec.name+'. Give each a distinct Word tag before strict export.':
+        'The tags “'+(previous.spec.tag||previous.spec.alias)+'” and “'+(spec.tag||spec.alias)+'” both become '+spec.name+'. Change one of them in Word.','blocker',spec.source);
       if(!previous)bindings.set(key,{spec,part:n.part,value:n.value});
       n.binding=prefix+spec.name+(spec.kind==='repeat'?'[*]':'');
     }
@@ -4694,7 +4746,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
       const headerBottom=m.header.length?g.header+storyHeight(m.header,fw):0,footerTop=m.footer.length?g.height-g.footer-storyHeight(m.footer,fw):g.height;
       const top=Math.max(frame.top,headerBottom),bottom=Math.min(frame.top+frame.height,footerTop),bodyH=Math.max(72,bottom-top);
       if(top>frame.top+0.5||bottom<frame.top+frame.height-0.5)m.bodyAdjusted={top,height:bodyH};
-      const floatXML=list=>list.map(({f,x,y})=>`<draw name="${f.name}" x="${pt(x)}" y="${pt(y)}" w="${pt(f.w)}" h="${pt(f.h)}">${metaXML(f)}<value><image contentType="${f.mime}" transferEncoding="base64" aspect="none">${f.data.split(',')[1]}</image></value></draw>`).join('');
+      const floatXML=list=>list.map(({f,x,y})=>f.kind!=='image'?nodesXML([Object.assign(f,{x,y})],library,flow.options?.textEncoding):`<draw name="${f.name}" x="${pt(x)}" y="${pt(y)}" w="${pt(f.w)}" h="${pt(f.h)}">${metaXML(f)}<value><image contentType="${f.mime}" transferEncoding="base64" aspect="none">${f.data.split(',')[1]}</image></value></draw>`).join('');
       return `<pageArea name="${m.name}" id="${m.id}"${m.qualified?` oddOrEven="${m.parity}" pagePosition="${m.pagePosition}"`:""}>${m.qualified?"":`<occur min="0" max="${m.type==='first'?1:-1}"/>`}<medium short="${pt(Math.min(g.width,g.height))}" long="${pt(Math.max(g.width,g.height))}" orientation="${g.width>g.height?'landscape':'portrait'}"/>${contentAreas(m,s,frame)}${pageBorderXML(g,frame,m)}${floatXML(floats.filter(p=>p.f.anchor?.behind))}${area('Header',m.header)}${area('Footer',m.footer)}${floatXML(floats.filter(p=>!p.f.anchor?.behind))}</pageArea>`;
       }).join('');
       return nestedDuplex?'<pageSet relation="duplexPaginated">'+pages+'</pageSet>':pages;
@@ -4754,7 +4806,7 @@ root.Validation={inventory,xfa,stages,preflight,grouping};
     return `<draw name="drawPageBorder" x="${pt(l)}" y="${pt(t)}" w="${pt(r-l)}" h="${pt(b-t)}"><value><rectangle>${['top','right','bottom','left'].map(edge).join('')}</rectangle></value></draw>`;
   }
   // Height estimate from exact line heights and measured wrapping.
-  const cellHeight=c=>c.kind==='text'?storyHeight([c],c.w):c.turn?c.minH||0:storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0);
+  const cellHeight=c=>c.kind==='text'?storyHeight([c],c.w):c.kind==='input'?Math.max(c.rowMinH||0,storyHeight([c],c.w)+(c.cellPadding?.top||0)+(c.cellPadding?.bottom||0)):c.turn?c.minH||0:storyHeight(c.children||[],c.w)+(c.padding?.top||0)+(c.padding?.bottom||0);
   function storyHeight(nodes,width) {
     let h=0;
     for(const n of nodes){
@@ -4856,17 +4908,19 @@ function checkInventory(model,xml){
 // Build, check and describe one form. The page and the API share this path. `accepts` may stop
 // the build after a stage, so that the page can show the reason before it writes anything.
 async function assemble(model,{fontFaces=[],overrides=null,timeStamp=null,...options}={},{onProgress=()=>{},accepts=()=>true}={}){
+ if(model.built)model=await model.fresh();
+ model.built=true;model.readWarnings=new Map([...model.warnings].map(([code,w])=>[code,{...w,locations:[...w.locations]}]));
  const flow=await Flow.build(model,{...options,overrides,onProgress});flow.fontFaces=fontFaces;
  if(overrides){const audit=Regeneration.applyOverrides(flow,overrides);if(audit.conflicts.length||audit.unmatched.length)throw Object.assign(new Error('Override profile conflicts with source; no override changes were applied.'),{overrideAudit:audit});}
  const fonts=flow.requiredFonts=Typography.audit(flow,fontFaces),about={faces:fonts,adobeAvailability:'not-verified'};
  if(fonts.some(f=>f.missingCodepoints?.length))model.issue('FONT_MISSING_GLYPHS','An inspected local font face lacks required source glyphs.','blocker');
- if(!accepts())return {model,flow,xml:null,evidence:{...Validation.preflight(model),fonts:about},stopped:'Additional formatting needs review.'};
+ if(!accepts(model))return {model,flow,xml:null,evidence:{...Validation.preflight(model),fonts:about},stopped:'Additional formatting needs review.'};
  onProgress('Checking text and structure…');
  const xml=Flow.createXDP(flow,{hash:model.hash,timeStamp});
  if(xml.length>X.LIMITS.expanded)throw new Error('The XDP exceeds the 160 MiB output limit.');
  const inventory=checkInventory(model,xml),evidence=Validation.stages(model,flow,xml);
  Object.assign(evidence,{sourceInventory:inventory,fonts:about,capabilities:Capabilities.registry()});flow.validation=evidence;
- return {model,flow,xml,evidence,stopped:accepts()?null:'Some source text is missing from the form.'};
+ return {model,flow,xml,evidence,stopped:accepts(model)?null:'Some source text is missing from the form.'};
 }
 async function convert(file,{strict=true,...options}={}){
  try{
@@ -5035,12 +5089,12 @@ root.Converter={checkInventory,assemble,convert,version:root.XDP.VERSION};
 
   async function buildInternal() {
     if (!state.model) throw new Error('Choose a Word document first.');
-    invalidate(); const model = state.model;
-    state.evidence = Validation.preflight(model);
+    invalidate();
+    state.evidence = Validation.preflight(state.model);
     if (sourceBlocked()) { message('Review the detected issues before converting.', 'ready'); showChecks(); return false; }
     message('Creating flowing paragraphs…', 'building'); refresh(); await X.tick();
-    const {flow, xml, evidence, stopped} = await Converter.assemble(model, {...options, profile: state.nameProfile, fontFaces: state.fontFaces},
-      {onProgress: text => message(text, 'building'), accepts: () => !sourceBlocked()});
+    const {model, flow, xml, evidence, stopped} = await Converter.assemble(state.model, {...options, profile: state.nameProfile, fontFaces: state.fontFaces},
+      {onProgress: text => message(text, 'building'), accepts: model => { state.model = model; return !sourceBlocked(); }});
     state.fonts = Layout.auditFonts(model); state.evidence = evidence;
     if (stopped) { message(stopped, 'ready'); showChecks(); return false; }
     const hash = await X.sha256(xml);
@@ -5169,6 +5223,8 @@ root.Converter={checkInventory,assemble,convert,version:root.XDP.VERSION};
   $('blockSize').onchange = $('inlineFields').onchange = $('sharedStyles').onchange = $('automaticLists').onchange = $('workbenchMode').onchange = () => {
     if(state.busy)return;
     invalidate(); clearError();
+    // The notes of the last build describe the options of that build.
+    if(state.model?.readWarnings){state.model.warnings=new Map(state.model.readWarnings);state.evidence=Validation.preflight(state.model);}
     if(state.model)message('Structure changed. Convert to rebuild the hierarchy.', 'ready');
     refresh();
   };

@@ -67,7 +67,9 @@ def compare(reference, candidate, output, dpi=144, tolerance=0, limit=0.0, max_s
                 continue
             original, actual = render(a, dpi), render(b, dpi)
             if actual.size != original.size:
-                actual = actual.crop((0, 0, *original.size))
+                # Compare the area both pages have. A crop beyond the edge would add black pixels.
+                common = (0, 0, min(original.width, actual.width), min(original.height, actual.height))
+                original, actual = original.crop(common), actual.crop(common)
             red, green, blue = ImageChops.difference(original, actual).split()
             maximum = ImageChops.lighter(red, ImageChops.lighter(green, blue))
             mask = maximum.point(lambda p: 255 if p > tolerance else 0)

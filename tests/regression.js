@@ -612,6 +612,63 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     report('Rotated cells keep their direction, and cells are as tall as their row');
   }
   {
+    // Repeating sections inside tables: one repeat, with the data path of its own scope.
+    const cell=b=>`<w:tc><w:tcPr/>${b}</w:tc>`,table=rows=>`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>${rows}</w:tbl>`;
+    const lines=b=>sdt('Lines','<w15:repeatingSection/>',sdt('Line','<w15:repeatingSectionItem/>',b)),sku=sdt('SKU','<w:text/>',run('ABC'));
+    const shape=async(name,body)=>{const doc=parse(await Converter.convert(await make(name,body,settings(15))));
+      return [all(doc,'subform').filter(n=>child(n,'occur')).map(n=>[n.getAttribute('layout'),child(n,'bind').getAttribute('ref')]),all(doc,'field').map(n=>child(n,'bind').getAttribute('ref'))];};
+    eq(await shape('cellrepeat',table('<w:tr>'+cell(para(run('Label')))+cell(lines(para(sku)))+'</w:tr>')),[[['tb','$record.Lines[*]']],['SKU']]);
+    eq(await shape('rowrepeat',table('<w:tr>'+cell(para(run('Head')))+cell(para(run('Value')))+'</w:tr>'+lines('<w:tr>'+cell(para(run('Code'))+para(sku))+cell(para(sdt('Qty','<w:text/>',run('2'))))+'</w:tr>'))),[[['row','$record.Lines[*]']],['SKU','Qty']]);
+    // Different tags never share a value, and two tick boxes never do.
+    const box=tag=>sdt(tag,'<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox>',run('☐'));
+    await blocked(await make('collide',para(box('Option-A'))+para(box('Option A'))),'DUPLICATE_BINDING');
+    await blocked(await make('texts',para(sdt('Ref-A','<w:text/>',run('X')))+para(sdt('Ref A','<w:text/>',run('X')))),'DUPLICATE_BINDING');
+    await blocked(await make('boxes',para(box('Agree'))+para(box('Agree'))),'DUPLICATE_BINDING');
+    report('Repeats inside tables keep one scope, and different answers never share a value');
+  }
+  {
+    // The source inventory: lost numbers count, content that Word does not show does not.
+    const lost=t=>para(run('Before'))+para('<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF x </w:instrText></w:r>'+run(t));
+    await blocked(await make('number',lost('12345')),'SOURCE_TEXT_MISSING');
+    const status=async(name,body,stories={})=>(await Converter.convert(await make(name,body,{...settings(15),...stories}))).evidence.sourceInventory.status;
+    const page=`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${run('7')}<w:r><w:fldChar w:fldCharType="end"/></w:r>`;
+    eq(await status('counter',para(run('Page ')+page)),'passed');
+    const mark=type=>`<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`,code=t=>`<w:r><w:instrText xml:space="preserve">${t}</w:instrText></w:r>`;
+    eq(await status('condition',para(run('Total ')+mark('begin')+code(' IF ')+page+code(' &gt; 2 "more" "less" ')+mark('separate')+run('less')+mark('end'))),'passed');
+    for(const type of ['first','even'])eq(await status('inactive',para(run('Body'))+`<w:sectPr><w:headerReference w:type="${type}" r:id="header1"/></w:sectPr>`,{header1:`<w:hdr ${ns}>${para(run('Switched off'))}</w:hdr>`}),'passed');
+    for(const hyphen of ['noBreakHyphen','softHyphen'])eq(await status('hyphen',para(`<w:r><w:t>non</w:t><w:${hyphen}/><w:t>profit</w:t></w:r>`)),'passed');
+    eq(await status('symbol',para('<w:r><w:t>angle</w:t><w:sym w:font="Symbol" w:char="F061"/><w:t>10</w:t></w:r>')),'passed');
+    eq(await status('branch',para(run('Start ')+`<mc:AlternateContent><mc:Choice xmlns:zz="urn:unsupported" Requires="zz">${run('Futuristic')}</mc:Choice><mc:Fallback>${run('Ordinary')}</mc:Fallback></mc:AlternateContent>`)),'passed');
+    report('Lost numbers block strict export, and content that Word does not show never does');
+  }
+  {
+    // Word counts all instances of one abstract list together, also when one of them restarts.
+    const numbering=`<w:numbering ${ns}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>${[[1,1],[2,10]].map(([id,start])=>`<w:num w:numId="${id}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="${start}"/></w:lvlOverride></w:num>`).join('')}</w:numbering>`;
+    const li=(id,t)=>para(`<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${id}"/></w:numPr></w:pPr>`+run(t));
+    const out=await Converter.convert(await make('interleaved',li(1,'A')+li(2,'B')+li(1,'A')+li(2,'B'),{...settings(15),numbering}));
+    eq(out.flow.objects.flatMap(o=>(o.paragraphs||[o]).map(p=>p.text.split('\t')[0])),['1.','10.','11.','12.']);
+    // A saved block name survives one edited paragraph, not a block with mostly new content.
+    const p=(id,t)=>`<w:p w14:paraId="0000000${id}">${run(t)}</w:p>`,block=list=>make('block',list.map((t,i)=>p(i+1,t)).join(''),settings(15));
+    const first=await Converter.convert(await block(['One','Two','Three'])),saved=app.Maintain.profile(first.flow,first.model);
+    saved.names[first.flow.objects[0].key]='txtTerms';
+    const named_=async list=>(await Converter.convert(await block(list),{profile:saved})).flow.objects[0].name==='txtTerms';
+    eq([await named_(['One','Two edited','Three']),await named_(['One','Other','Different'])],[true,false]);
+    report('Restarted lists share one counter, and block names follow their content');
+  }
+  {
+    // Headers: a table of fields has its real height, and anchored shapes have page coordinates.
+    const wps='http://schemas.microsoft.com/office/word/2010/wordprocessingShape',wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',a='http://schemas.openxmlformats.org/drawingml/2006/main';
+    const head=b=>({...settings(15),header1:`<w:hdr ${ns}>${b}</w:hdr>`}),sect='<w:sectPr><w:headerReference w:type="default" r:id="header1"/></w:sectPr>';
+    const top=async(name,content)=>points(all(parse(await Converter.convert(await make(name,para(run('Body'))+sect,head('<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid>'+Array.from({length:8},(_,i)=>`<w:tr><w:tc><w:tcPr/>${para(content(i))}</w:tc></w:tr>`).join('')+'</w:tbl>'+para(''))))),'contentArea')[0],'y');
+    near(await top('fieldhead',i=>sdt('F'+i,'<w:text/>',run('Value'))),await top('texthead',()=>run('Value')),0.5);
+    const page=`<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${run('1')}<w:r><w:fldChar w:fldCharType="end"/></w:r>`;
+    const box=`<w:r><w:drawing><wp:anchor xmlns:wp="${wp}" behindDoc="0"><wp:positionH relativeFrom="page"><wp:posOffset>2540000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>1270000</wp:posOffset></wp:positionV><wp:extent cx="1905000" cy="635000"/><wp:wrapNone/><wp:docPr id="3" name="Box"/><a:graphic xmlns:a="${a}"><a:graphicData uri="${wps}"><wps:wsp xmlns:wps="${wps}"><wps:cNvSpPr txBox="1"/><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent>${para(run('Boxed ')+page)}</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`;
+    const doc=parse(await Converter.convert(await make('headbox',para(run('Body'))+sect,head(para(box+run('Head'))))));
+    let shape=all(doc,'draw').find(d=>d.textContent.includes('Boxed'));while(!shape.hasAttribute('x'))shape=shape.parentElement;
+    eq([shape.parentElement.localName,points(shape,'x'),points(shape,'y')],['pageArea',200,100]);
+    report('Header tables of fields have a height, and header shapes keep their page position');
+  }
+  {
     // Data description: names and repeats of the XML that the form reads.
     const row=sdt('Line','<w15:repeatingSectionItem/>',para(sdt('SKU','<w:text/>',run('ABC'))));
     const file=await make('data',para(run('Name ')+sdt('Customer','<w:text/>',run('Ann')))+sdt('Lines','<w15:repeatingSection/>',row)+para(sdt('Notes','<w:text/>',run('None'))));
@@ -683,6 +740,18 @@ async function runRegression(app, report = console.log, capture = () => {}) {
     const asked=[],original=app.confirm;app.confirm=question=>{asked.push(question);return false;};
     try{await Workbench.importNames(new app.File([JSON.stringify(names)],'plain.names.json'));}finally{app.confirm=original;}
     eq([asked.length,asked[0].includes('plain.docx'),Workbench.state.nameProfile],[1,true,null]);
+    // Every build starts from the document: stable data names, and no notes of other options.
+    const wrapped=para(run('I, ')+sdt('Declarant','<w:text/>',run('Alex Smith'))+run(', declare that the information on this form is correct and complete, and that I will report every change without delay to the office named above.'));
+    const model=await app.DocxModel.load(await make('twice',wrapped,settings(15))),codes=async inlineFields=>[...(await Converter.assemble(model,{inlineFields})).model.warnings.keys()].filter(c=>/FLOATING_FIELD|INLINE_CONTROL/.test(c));
+    eq([await codes('floating'),await codes('fillable')],[['FLOW_FLOATING_FIELD'],['INLINE_CONTROL']]);
+    const legacy='<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="StaffName"/><w:enabled/><w:textInput/></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'+run('Jo')+'<w:r><w:fldChar w:fldCharType="end"/></w:r>';
+    await Workbench.loadFile(await make('again',para(run('Name: ')+legacy)+wrapped,settings(15)));
+    const build=async()=>{await Workbench.build();return [Workbench.state.output.flow.inputs.map(i=>i.binding),Workbench.state.model.warnings.has('FLOW_FLOATING_FIELD')];};
+    eq(await build(),[['$record.StaffName','$record.Declarant'],true]);
+    const option=$('inlineFields');option.focus();option.checked=false;option.dispatchEvent(new app.Event('change'));
+    eq([Workbench.state.model.warnings.has('FLOW_FLOATING_FIELD'),page.activeElement.id],[false,'inlineFields']);
+    eq(await build(),[['$record.StaffName','$record.Declarant'],false]);
+    option.checked=true;option.dispatchEvent(new app.Event('change'));
     report('The page reports layout differences, keeps keyboard focus and asks before using names of another document');
   }
   {
